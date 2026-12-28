@@ -1,16 +1,179 @@
-body {
+* {
   box-sizing: border-box;
-  min-height: 100vh;
-  min-height: 100dvh;
+}
+
+body {
+  --accent: #006d60;
+  --muted: #536663;
+  --padding: clamp(1.125rem, 4vw, 2rem);
+  max-width: 52rem;
+  margin: 0 auto;
+  padding: clamp(1.5rem, 5vh, 3.5rem) 1rem;
+  background: #f5f8f5;
+  color: #152e2b;
+  font: 1rem/1.5 system-ui, sans-serif;
+}
+
+h1, h2, p, fieldset {
   margin: 0;
-  padding: 1rem;
-  display: grid;
-  place-items: center;
-  font-family: system-ui, sans-serif;
-  text-align: center;
+}
+
+.brand, .intro, .field-heading, .actions, button, h2 {
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
+}
+
+.brand {
+  font-size: 1.375rem;
+  font-weight: 750;
+  letter-spacing: -0.04em;
+}
+
+.intro, .field-heading {
+  justify-content: space-between;
+}
+
+.intro {
+  margin: 2rem 0 1.5rem;
 }
 
 h1 {
-  margin: 0;
-  font-size: clamp(1.5rem, 4vw, 2.5rem);
+  font-size: clamp(2rem, 6vw, 2.875rem);
+  letter-spacing: -0.045em;
+  line-height: 1.15;
+  margin-bottom: 0.5rem;
+}
+
+.illustration {
+  width: 22%;
+  flex: none;
+}
+
+.panel {
+  background: white;
+  border: 1px solid #d9e3de;
+  border-radius: 1.25rem;
+  box-shadow: 0 6px 24px rgb(23 55 46 / 5%);
+}
+
+form, section {
+  padding: var(--padding);
+}
+
+fieldset {
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+
+label, h2 {
+  font-size: 1.0625rem;
+  font-weight: 650;
+}
+
+.intro p, #count, #original:empty {
+  color: var(--muted);
+}
+
+#count {
+  font-size: 0.875rem;
+  font-variant-numeric: tabular-nums;
+}
+
+textarea, button {
+  font: inherit;
+  color: inherit;
+  border: 1px solid #acbdb7;
+  border-radius: 0.625rem;
+  background: white;
+}
+
+textarea {
+  display: block;
+  width: 100%;
+  padding: 0.875rem 1rem;
+  margin-top: 0.625rem;
+  resize: vertical;
+  min-height: 8rem;
+}
+
+textarea::placeholder {
+  color: #657572;
+}
+
+textarea:focus, button:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 3px;
+}
+
+.actions {
+  margin-top: 1.25rem;
+  flex-wrap: wrap;
+}
+
+button {
+  cursor: pointer;
+  justify-content: center;
+  min-height: 2.875rem;
+  padding: 0.625rem 1.25rem;
+  font-weight: 600;
+}
+
+button[type="submit"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: white;
+}
+
+button:enabled:hover {
+  filter: brightness(0.92);
+}
+
+button:disabled, textarea:disabled {
+  cursor: wait;
+  opacity: 0.65;
+}
+
+#error, #original {
+  overflow-wrap: anywhere;
+}
+
+#error {
+  color: #ac2921;
+}
+
+#error:not(:empty), #loading:not(:empty), #original {
+  margin-top: 0.625rem;
+}
+
+section {
+  border-top: 1px solid #dce5e0;
+}
+
+h2 svg, #loading {
+  color: var(--accent);
+}
+
+#original {
+  white-space: pre-wrap;
+}
+
+#original:empty::before {
+  content: "Your submitted message will appear here.";
+}
+
+@media (max-width: 32rem) {
+  .illustration {
+    display: none;
+  }
+
+  textarea {
+    height: 11rem;
+  }
+
+  button {
+    flex: auto;
+    padding-inline: 0.75rem;
+  }
 }
