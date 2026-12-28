@@ -1,6 +1,35 @@
 """Shared configuration for browser-based project requirement analysis."""
 
+from .validator import ENTRY_FIELDS
+
 MODEL_ID = "Qwen2.5-3B-Instruct-q4f16_1-MLC"
+
+# The backend validator also rejects whitespace-only strings.
+NON_BLANK_STRING_SCHEMA = {
+    "type": "string",
+    "minLength": 1,
+}
+
+ANALYSIS_JSON_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "project_type": NON_BLANK_STRING_SCHEMA,
+        **{
+            section: {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {field: NON_BLANK_STRING_SCHEMA for field in fields},
+                    "required": list(fields),
+                    "additionalProperties": False,
+                },
+            }
+            for section, fields in ENTRY_FIELDS.items()
+        },
+    },
+    "required": ["project_type", *ENTRY_FIELDS],
+    "additionalProperties": False,
+}
 
 SYSTEM_PROMPT = """You analyze client project requests for BriefReady.
 

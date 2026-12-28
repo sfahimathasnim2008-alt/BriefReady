@@ -2,7 +2,7 @@ from pathlib import Path
 
 from flask import Flask, jsonify, request
 
-from .analysis import MODEL_ID, SYSTEM_PROMPT
+from .analysis import ANALYSIS_JSON_SCHEMA, MODEL_ID, SYSTEM_PROMPT
 from .fallback import build_fallback_analysis
 from .validator import AnalysisValidationError, validate_analysis
 
@@ -23,7 +23,7 @@ def health():
 
 @app.get("/api/analysis-config")
 def analysis_config():
-    return jsonify(model_id=MODEL_ID, system_prompt=SYSTEM_PROMPT)
+    return jsonify(model_id=MODEL_ID, system_prompt=SYSTEM_PROMPT, json_schema=ANALYSIS_JSON_SCHEMA)
 
 
 def validate_request_text(data):
