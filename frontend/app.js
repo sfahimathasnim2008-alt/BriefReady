@@ -1,17 +1,22 @@
 export const WEBLLM_CDN = "https://cdn.jsdelivr.net/npm/@mlc-ai/web-llm@0.2.89/+esm";
 export const MODEL_ID = "Qwen2.5-3B-Instruct-q4f16_1-MLC";
 export const SAFE_MODEL_INPUT_TOKENS = 4096;
+export const MAX_OUTPUT_TOKENS = 1024;
+const PROMPT_SAFETY_TOKENS = 512;
 const DEFAULT_TIMEOUTS = {
   config: 20_000,
   model: 10 * 60_000,
   generation: 90_000,
   validation: 20_000,
   fallback: 20_000,
+  engineWait: 2_000,
+  cleanup: 250,
 };
 
 class TimeoutError extends Error {}
 class MalformedOutputError extends Error {}
 class ValidationRejectionError extends Error {}
+class OversizedPromptError extends Error {}
 class ApiError extends Error {
   constructor(status, message) {
     super(message);
@@ -61,8 +66,9 @@ export function createAnalysisController({
   const clearButton = get("#clear-button");
 
   let configPromise = null;
-  let enginePromise = null;
+  let engineInitialization = null;
   let engine = null;
+  let activeGenerationPromise = null;
   let requestToken = 0;
   let activeTask = null;
 
@@ -91,11 +97,8 @@ export function createAnalysisController({
     let timer;
     const timeoutPromise = new Promise((_, reject) => {
       timer = timers.setTimeout(() => {
-        try {
-          onTimeout?.();
-        } finally {
-          reject(new TimeoutError(messageText));
-        }
+        reject(new TimeoutError(messageText));
+        try { Promise.resolve(onTimeout?.()).catch(() => {}); } catch {}
       }, milliseconds);
     });
     return Promise.race([promise, timeoutPromise]).finally(() => timers.clearTimeout(timer));
@@ -149,43 +152,79 @@ export function createAnalysisController({
     return configPromise;
   }
 
+  async function safelyInterrupt(targetEngine = engine) {
+    if (typeof targetEngine?.interruptGenerate !== "function") return;
+    let interruptWork;
+    try { interruptWork = Promise.resolve(targetEngine.interruptGenerate()); } catch { return; }
+    try {
+      await withTimeout(interruptWork, timeout.cleanup, "Engine interruption timed out.");
+    } catch {}
+  }
+
+  async function safelyUnload(targetEngine) {
+    if (typeof targetEngine?.unload !== "function") return;
+    let unloadWork;
+    try { unloadWork = Promise.resolve(targetEngine.unload()); } catch { return; }
+    try {
+      await withTimeout(unloadWork, timeout.cleanup, "Engine unload timed out.");
+    } catch {}
+  }
+
   async function getEngine(modelId, task) {
     if (engine) return engine;
-    if (!enginePromise) {
-      const record = { promise: null };
-      const rawInitialization = Promise.resolve().then(async () => {
-        const adapter = await getGpu()?.requestAdapter();
-        if (!adapter) throw new Error("WebGPU is unavailable in this browser or device.");
-        const webllm = await loadWebLLM();
-        return webllm.CreateMLCEngine(modelId, {
-          initProgressCallback: (progressInfo) => {
-            if (enginePromise !== record || !isCurrent(task)) return;
-            const progress = Number.isFinite(progressInfo?.progress) ? progressInfo.progress * 100 : null;
-            setLoading(progressInfo?.text || "Downloading and loading the local AI model...", progress);
-          },
-        });
-      });
-      record.promise = rawInitialization.then((initializedEngine) => {
-        if (enginePromise !== record) {
-          try { initializedEngine?.unload?.(); } catch {}
-          throw new Error("Model initialization was cancelled.");
-        }
-        engine = initializedEngine;
-        return initializedEngine;
-      });
-      enginePromise = record;
+    while (engineInitialization) {
+      const previous = engineInitialization;
+      try {
+        await withTimeout(previous.done, timeout.engineWait, "A previous model initialization is still settling.");
+      } catch (failure) {
+        throw failure;
+      }
+      if (!isCurrent(task)) return null;
+      if (engine) return engine;
     }
 
-    const record = enginePromise;
+    let resolveDone;
+    const record = {
+      owner: task,
+      cancelled: false,
+      done: new Promise((resolve) => { resolveDone = resolve; }),
+    };
+    engineInitialization = record;
+    const initialization = Promise.resolve().then(async () => {
+      const adapter = await getGpu()?.requestAdapter();
+      if (record.cancelled || !isCurrent(task)) throw new Error("Model initialization was cancelled.");
+      if (!adapter) throw new Error("WebGPU is unavailable in this browser or device.");
+      const webllm = await loadWebLLM();
+      if (record.cancelled || !isCurrent(task)) throw new Error("Model initialization was cancelled.");
+      return webllm.CreateMLCEngine(modelId, {
+        initProgressCallback: (progressInfo) => {
+          if (engineInitialization !== record || record.cancelled || !isCurrent(task)) return;
+          const progress = Number.isFinite(progressInfo?.progress) ? progressInfo.progress * 100 : null;
+          setLoading(progressInfo?.text || "Downloading and loading the local AI model...", progress);
+        },
+      });
+    });
+    record.promise = initialization.then(async (initializedEngine) => {
+      if (engineInitialization !== record || record.cancelled || !isCurrent(task)) {
+        await safelyUnload(initializedEngine);
+        throw new Error("Model initialization was cancelled.");
+      }
+      engine = initializedEngine;
+      return initializedEngine;
+    }).finally(() => {
+      if (engineInitialization === record) engineInitialization = null;
+      resolveDone();
+    });
+
     try {
       return await withTimeout(
         record.promise,
         timeout.model,
         "Loading the local AI model timed out.",
-        () => { if (enginePromise === record) enginePromise = null; },
+        () => { record.cancelled = true; },
       );
     } catch (failure) {
-      if (enginePromise === record) enginePromise = null;
+      record.cancelled = true;
       throw failure;
     }
   }
@@ -238,11 +277,40 @@ export function createAnalysisController({
     return activeTask === task && task.id === requestToken;
   }
 
-  function interruptEngine() {
-    try { engine?.interruptGenerate?.(); } catch {}
+  function validateSchemaValue(value, schema, path = "analysis") {
+    if (!schema || typeof schema !== "object") return;
+    if (schema.type === "object") {
+      if (!value || typeof value !== "object" || Array.isArray(value) || Object.getPrototypeOf(value) !== Object.prototype) {
+        throw new MalformedOutputError(`${path} must be a plain object.`);
+      }
+      for (const key of schema.required ?? []) {
+        if (!Object.hasOwn(value, key)) throw new MalformedOutputError(`${path}.${key} is required.`);
+      }
+      for (const [key, fieldValue] of Object.entries(value)) {
+        const fieldSchema = schema.properties?.[key];
+        if (!fieldSchema && schema.additionalProperties === false) {
+          throw new MalformedOutputError(`${path}.${key} is not allowed.`);
+        }
+        if (fieldSchema) validateSchemaValue(fieldValue, fieldSchema, `${path}.${key}`);
+      }
+    } else if (schema.type === "array") {
+      if (!Array.isArray(value)) throw new MalformedOutputError(`${path} must be an array.`);
+      if (schema.items) value.forEach((item, index) => validateSchemaValue(item, schema.items, `${path}[${index}]`));
+    } else if (schema.type === "string") {
+      if (typeof value !== "string") throw new MalformedOutputError(`${path} must be a string.`);
+      if (schema.minLength && value.length < schema.minLength) {
+        throw new MalformedOutputError(`${path} must contain at least ${schema.minLength} character(s).`);
+      }
+    } else if (schema.type === "number" && (typeof value !== "number" || !Number.isFinite(value))) {
+      throw new MalformedOutputError(`${path} must be a finite number.`);
+    } else if (schema.type === "integer" && !Number.isInteger(value)) {
+      throw new MalformedOutputError(`${path} must be an integer.`);
+    } else if (schema.type === "boolean" && typeof value !== "boolean") {
+      throw new MalformedOutputError(`${path} must be a boolean.`);
+    }
   }
 
-  function validateRawAnalysis(rawText) {
+  function validateRawAnalysis(rawText, jsonSchema) {
     let parsed;
     try {
       parsed = JSON.parse(rawText);
@@ -252,11 +320,12 @@ export function createAnalysisController({
     if (!isPlainAnalysisObject(parsed)) {
       throw new MalformedOutputError("Expected a plain object with exactly project_type, confirmed, unclear, and missing; project_type must be non-empty and the other values must be arrays.");
     }
+    validateSchemaValue(parsed, jsonSchema);
     return parsed;
   }
 
-  async function validateGeneratedAnalysis(requestText, rawText, task) {
-    const parsed = validateRawAnalysis(rawText);
+  async function validateGeneratedAnalysis(requestText, rawText, jsonSchema, task) {
+    const parsed = validateRawAnalysis(rawText, jsonSchema);
     try {
       return await fetchJson(
         "/api/validate-analysis",
@@ -292,6 +361,44 @@ export function createAnalysisController({
     );
   }
 
+  function assertPromptBudget(messages) {
+    const promptTokens = messages.reduce((total, entry) => total + estimateInputTokens(entry.content || ""), 0);
+    const totalTokens = promptTokens + PROMPT_SAFETY_TOKENS + MAX_OUTPUT_TOKENS;
+    if (totalTokens > safeInputTokens) {
+      throw new OversizedPromptError(`The local AI prompt needs about ${totalTokens} tokens including its output reserve; the safe budget is ${safeInputTokens}.`);
+    }
+  }
+
+  async function waitForEngineIdle(task) {
+    const previous = activeGenerationPromise;
+    if (!previous) return;
+    try {
+      await withTimeout(previous.done, timeout.engineWait, "The local AI engine is still finishing an earlier request.");
+    } catch (failure) {
+      if (!isCurrent(task)) return;
+      throw failure;
+    }
+  }
+
+  function startGeneration(model, messages, jsonSchema) {
+    let resolveDone;
+    const record = { done: new Promise((resolve) => { resolveDone = resolve; }) };
+    const operation = Promise.resolve().then(() => model.chat.completions.create({
+      messages,
+      temperature: 0,
+      max_tokens: MAX_OUTPUT_TOKENS,
+      response_format: { type: "json_object", schema: JSON.stringify(jsonSchema) },
+    }));
+    record.operation = operation;
+    activeGenerationPromise = record;
+    const finish = () => {
+      if (activeGenerationPromise === record) activeGenerationPromise = null;
+      resolveDone();
+    };
+    operation.then(finish, finish);
+    return operation;
+  }
+
   async function generateAndValidate(requestText, config, model, task) {
     const baseMessages = [
       { role: "system", content: config.system_prompt },
@@ -310,30 +417,30 @@ export function createAnalysisController({
         ]
         : baseMessages;
 
+      assertPromptBudget(messages);
+      await waitForEngineIdle(task);
+      if (!isCurrent(task)) return null;
+
       let completion;
       try {
         setLoading(attempt === 0 ? "Analysing the request with local AI..." : "Correcting the AI response...");
         completion = await withTimeout(
-          model.chat.completions.create({
-            messages,
-            temperature: 0,
-            max_tokens: 1024,
-            response_format: { type: "json_object", schema: JSON.stringify(config.json_schema) },
-          }),
+          startGeneration(model, messages, config.json_schema),
           timeout.generation,
           "Local AI generation timed out.",
-          interruptEngine,
+          () => safelyInterrupt(engine),
         );
-      } catch (failure) {
-        if (failure instanceof TimeoutError) interruptEngine();
-        throw failure;
-      }
+      } catch (failure) { throw failure; }
       if (!isCurrent(task)) return null;
 
-      previousRaw = completion?.choices?.[0]?.message?.content;
-      if (typeof previousRaw !== "string") throw new MalformedOutputError("The model returned no JSON text.");
       try {
-        return await validateGeneratedAnalysis(requestText, previousRaw, task);
+        const choice = completion?.choices?.[0];
+        previousRaw = choice?.message?.content;
+        if (choice?.finish_reason === "length") {
+          throw new MalformedOutputError("The model output was truncated at the output token limit.");
+        }
+        if (typeof previousRaw !== "string") throw new MalformedOutputError("The model returned no JSON text.");
+        return await validateGeneratedAnalysis(requestText, previousRaw, config.json_schema, task);
       } catch (failure) {
         if (failure instanceof MalformedOutputError || failure instanceof ValidationRejectionError) {
           if (attempt === 0) {
@@ -355,10 +462,16 @@ export function createAnalysisController({
       if (!isCurrent(task)) return;
       if (config.model_id !== MODEL_ID) throw new Error("The configured local model is unavailable.");
 
-      const estimatedTokens = estimateInputTokens(config.system_prompt) + estimateInputTokens(requestText) + 512;
-      if (estimatedTokens > safeInputTokens) {
+      const initialMessages = [
+        { role: "system", content: config.system_prompt },
+        { role: "user", content: requestText },
+      ];
+      try {
+        assertPromptBudget(initialMessages);
+      } catch (failure) {
+        if (!(failure instanceof OversizedPromptError)) throw failure;
         fallbackNote = "This request is too large for the safe local AI input budget, so rule-based fallback was used.";
-        throw new Error(fallbackNote);
+        throw failure;
       }
 
       setLoading("Checking WebGPU and preparing the local model...");
@@ -378,6 +491,7 @@ export function createAnalysisController({
       if (!isCurrent(task)) return;
       if (failure instanceof TimeoutError) fallbackNote = failure.message;
       else if (failure instanceof ValidationRejectionError || failure instanceof MalformedOutputError) fallbackNote = failure.message;
+      else if (failure instanceof OversizedPromptError) fallbackNote = `This request is too large for the safe local AI input budget. ${failure.message} Rule-based fallback was used.`;
       else if (failure?.message && fallbackNote === "Local AI analysis was unavailable; showing rule-based fallback results.") {
         fallbackNote = `${failure.message} Rule-based fallback was used.`;
       }
@@ -397,8 +511,8 @@ export function createAnalysisController({
     activeTask = null;
     if (staleTask) {
       staleTask.controller.abort();
-      interruptEngine();
-      enginePromise = null;
+      void safelyInterrupt(engine);
+      if (engineInitialization) engineInitialization.cancelled = true;
       configPromise = null;
     }
     message.value = "";
@@ -451,7 +565,12 @@ export function createAnalysisController({
   });
   updateCount();
 
-  return { clear, submit, renderAnalysis, getEngineState: () => ({ engine, enginePromise }) };
+  return {
+    clear,
+    submit,
+    renderAnalysis,
+    getEngineState: () => ({ engine, engineInitialization, activeGenerationPromise }),
+  };
 }
 
 if (typeof document !== "undefined") {

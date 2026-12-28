@@ -61,10 +61,27 @@ function response(status, body) {
 }
 
 const validRaw = JSON.stringify({ project_type: "Website", confirmed: [], unclear: [], missing: [] });
+const textSchema = { type: "string", minLength: 1 };
+const entrySchema = (properties) => ({
+  type: "object",
+  properties,
+  required: Object.keys(properties),
+  additionalProperties: false,
+});
 const analysisConfig = {
   model_id: MODEL_ID,
   system_prompt: "Analyze the client request and return JSON.",
-  json_schema: { type: "object" },
+  json_schema: {
+    type: "object",
+    properties: {
+      project_type: textSchema,
+      confirmed: { type: "array", items: entrySchema({ requirement: textSchema, evidence: textSchema }) },
+      unclear: { type: "array", items: entrySchema({ requirement: textSchema, evidence: textSchema, reason: textSchema }) },
+      missing: { type: "array", items: entrySchema({ requirement: textSchema, reason: textSchema }) },
+    },
+    required: ["project_type", "confirmed", "unclear", "missing"],
+    additionalProperties: false,
+  },
 };
 
 function fallbackBody(requestText) {
@@ -124,8 +141,9 @@ test("Clear unlocks immediately and ignores late results after a new request", a
   let calls = 0;
   let interrupts = 0;
   const harness = makeHarness({
+    timeoutOverrides: { engineWait: 8 },
     createEngine: () => ({
-      interruptGenerate() { interrupts += 1; },
+      interruptGenerate() { interrupts += 1; return Promise.reject(new Error("interrupt rejected")); },
       chat: { completions: { create: () => (++calls === 1 ? firstGeneration.promise : Promise.resolve({ choices: [{ message: { content: validRaw } }] })) } },
     }),
   });
@@ -141,15 +159,17 @@ test("Clear unlocks immediately and ignores late results after a new request", a
   assert.equal(interrupts, 1);
 
   await harness.controller.submit("new request");
-  assert.equal(harness.elements.get("#original").textContent, "new request");
+  assert.equal(calls, 1, "the busy engine must not receive an overlapping generation");
+  assert.equal(harness.elements.get("#analysis-mode").textContent, "Rule-based fallback analysis");
   firstGeneration.resolve({ choices: [{ message: { content: JSON.stringify({ project_type: "Old", confirmed: [], unclear: [], missing: [] }) } }] });
   await stale;
-  assert.equal(harness.elements.get("#original").textContent, "new request");
+  await harness.controller.submit("later request");
+  assert.equal(calls, 2);
+  assert.equal(harness.elements.get("#original").textContent, "later request");
 });
 
 test("timed-out initialization detaches and a later request can initialize again", async () => {
   const lateInit = deferred();
-  let creates = 0;
   const workingEngine = {
     chat: { completions: { create: async () => ({ choices: [{ message: { content: validRaw } }] }) } },
   };
@@ -167,17 +187,20 @@ test("timed-out initialization detaches and a later request can initialize again
     },
     getGpu: () => ({ requestAdapter: async () => ({}) }),
     loadWebLLM: async () => ({ CreateMLCEngine: () => (++createCalls === 1 ? lateInit.promise : workingEngine) }),
-    timeoutOverrides: { config: 100, model: 8, generation: 100, validation: 100, fallback: 100 },
+    timeoutOverrides: { config: 100, model: 8, generation: 100, validation: 100, fallback: 100, engineWait: 8, cleanup: 8 },
   });
   await ctl.submit("first");
   assert.equal(documentRef.querySelector("#analysis-mode").textContent, "Rule-based fallback analysis");
   await ctl.submit("second");
-  assert.equal(documentRef.querySelector("#analysis-mode").textContent, "AI analysis");
-  assert.equal(createCalls, 2);
+  assert.equal(documentRef.querySelector("#analysis-mode").textContent, "Rule-based fallback analysis");
+  assert.equal(createCalls, 1, "a pending initialization must not be duplicated");
   let unloaded = false;
-  lateInit.resolve({ unload() { unloaded = true; } });
+  lateInit.resolve({ async unload() { unloaded = true; throw new Error("cleanup rejected"); } });
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(unloaded, true);
+  await ctl.submit("third");
+  assert.equal(documentRef.querySelector("#analysis-mode").textContent, "AI analysis");
+  assert.equal(createCalls, 2);
 });
 
 test("generation timeout interrupts and fallback does not prevent healthy engine reuse", async () => {
@@ -193,29 +216,34 @@ test("generation timeout interrupts and fallback does not prevent healthy engine
   });
   await harness.controller.submit("first");
   assert.equal(harness.elements.get("#analysis-mode").textContent, "Rule-based fallback analysis");
+  stalledGeneration.resolve({ choices: [{ message: { content: validRaw } }] });
+  await new Promise((resolve) => setTimeout(resolve, 0));
   await harness.controller.submit("second");
   assert.equal(harness.elements.get("#analysis-mode").textContent, "AI analysis");
   assert.equal(calls, 2);
   assert.equal(harness.getEngineCreates(), 1);
   assert.ok(interrupted >= 1);
-  stalledGeneration.resolve({ choices: [{ message: { content: validRaw } }] });
-  await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(harness.elements.get("#original").textContent, "second");
 });
 
 test("malformed JSON gets one corrective retry", async () => {
   const prompts = [];
+  const generationOptions = [];
   let calls = 0;
   const harness = makeHarness({
-    createEngine: () => ({ chat: { completions: { create: async ({ messages }) => {
+    createEngine: () => ({ chat: { completions: { create: async (options) => {
+      const { messages } = options;
       prompts.push(messages);
       calls += 1;
+      generationOptions.push(options);
       return { choices: [{ message: { content: calls === 1 ? "{oops" : validRaw } }] };
     } } } }),
   });
   await harness.controller.submit("request");
   assert.equal(calls, 2);
   assert.match(prompts[1].at(-1).content, /Invalid JSON/);
+  assert.equal(generationOptions.length, 2);
+  assert.deepEqual(generationOptions.map(({ max_tokens }) => max_tokens), [1024, 1024]);
   assert.equal(harness.fetchCalls.filter(({ url }) => url === "/api/validate-analysis").length, 1);
 });
 
@@ -231,6 +259,65 @@ test("wrong raw keys are retried and rejected before validation", async () => {
   assert.equal(calls, 2);
   assert.equal(harness.fetchCalls.filter(({ url }) => url === "/api/validate-analysis").length, 0);
   assert.equal(harness.elements.get("#analysis-mode").textContent, "Rule-based fallback analysis");
+});
+
+for (const [section, item] of [
+  ["confirmed", { requirement: "Bakery" }],
+  ["unclear", { requirement: "Budget", evidence: "affordable", reason: 3 }],
+  ["missing", { requirement: "Deadline" }],
+]) {
+  test(`nested ${section} schema violations retry before backend validation`, async () => {
+    const invalidRaw = JSON.stringify({
+      project_type: "Website",
+      confirmed: section === "confirmed" ? [item] : [],
+      unclear: section === "unclear" ? [item] : [],
+      missing: section === "missing" ? [item] : [],
+    });
+    let generationCalls = 0;
+    const harness = makeHarness({
+      createEngine: () => ({ chat: { completions: { create: async () => {
+        generationCalls += 1;
+        return { choices: [{ message: { content: invalidRaw } }] };
+      } } } }),
+    });
+    await harness.controller.submit("request");
+    assert.equal(generationCalls, 2);
+    assert.equal(harness.fetchCalls.filter(({ url }) => url === "/api/validate-analysis").length, 0);
+    assert.equal(harness.elements.get("#analysis-mode").textContent, "Rule-based fallback analysis");
+  });
+}
+
+test("truncated JSON gets one bounded retry, then falls back", async () => {
+  const options = [];
+  let generationCalls = 0;
+  const harness = makeHarness({
+    createEngine: () => ({ chat: { completions: { create: async (request) => {
+      options.push(request);
+      generationCalls += 1;
+      return { choices: [{ finish_reason: "length", message: { content: validRaw } }] };
+    } } } }),
+  });
+  await harness.controller.submit("request");
+  assert.equal(generationCalls, 2);
+  assert.deepEqual(options.map(({ max_tokens }) => max_tokens), [1024, 1024]);
+  assert.equal(harness.elements.get("#analysis-mode").textContent, "Rule-based fallback analysis");
+});
+
+test("oversized corrective prompt skips the retry and falls back", async () => {
+  let generationCalls = 0;
+  const harness = makeHarness({
+    safeInputTokens: 1800,
+    systemPrompt: "S",
+    createEngine: () => ({ chat: { completions: { create: async () => {
+      generationCalls += 1;
+      return { choices: [{ message: { content: `{${"x".repeat(1000)}` } }] };
+    } } } }),
+  });
+  await harness.controller.submit("R");
+  assert.equal(generationCalls, 1);
+  assert.equal(harness.fetchCalls.filter(({ url }) => url === "/api/validate-analysis").length, 0);
+  assert.equal(harness.elements.get("#analysis-mode").textContent, "Rule-based fallback analysis");
+  assert.match(harness.elements.get("#analysis-note").textContent, /safe budget/);
 });
 
 test("validation rejection gets one corrective retry", async () => {
