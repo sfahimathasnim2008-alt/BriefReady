@@ -20,6 +20,25 @@ class AppTests(unittest.TestCase):
                 self.assertEqual(response.mimetype, "application/json")
                 self.assertEqual(response.get_json(), {"original_text": text})
 
+    def test_analyze_accepts_text_at_limit(self):
+        for text in (" " + "a" * 9_998 + "\n", "🍞" * 5_000):
+            with self.subTest(length=len(text)):
+                response = self.client.post("/api/analyze", json={"request_text": text})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.mimetype, "application/json")
+                self.assertEqual(response.get_json(), {"original_text": text})
+
+    def test_analyze_rejects_text_over_limit(self):
+        for text in ("a" * 10_001, "🍞" * 5_000 + "a"):
+            with self.subTest(length=len(text)):
+                response = self.client.post("/api/analyze", json={"request_text": text})
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.mimetype, "application/json")
+                self.assertEqual(
+                    response.get_json(),
+                    {"error": "Project request must not exceed 10,000 characters."},
+                )
+
     def test_analyze_rejects_blank_text(self):
         for text in ("", " \t\n"):
             with self.subTest(text=text):
