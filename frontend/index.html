@@ -57,7 +57,7 @@
             <button type="reset">Clear</button>
           </div>
         </fieldset>
-        <p id="loading" role="status"></p>
+        <p id="loading" role="status" aria-live="polite"></p>
       </form>
 
       <section aria-labelledby="result-heading">
@@ -68,6 +68,35 @@
           Original request
         </h2>
         <p id="original" aria-live="polite"></p>
+      </section>
+
+      <section id="analysis" aria-labelledby="analysis-heading" hidden>
+        <div class="analysis-heading">
+          <div>
+            <p class="eyebrow">Requirement analysis</p>
+            <h2 id="analysis-heading">Project brief</h2>
+          </div>
+          <span id="analysis-mode" class="mode-badge">Sample data · not live AI</span>
+        </div>
+        <p class="project-type-label">Project type</p>
+        <p id="project-type" class="project-type"></p>
+        <div class="requirement-groups">
+          <section class="requirement-group confirmed" aria-labelledby="confirmed-heading">
+            <div class="group-heading"><h3 id="confirmed-heading">Confirmed</h3><span class="count-wrap"><span id="confirmed-count" class="group-count">0</span><span class="count-label">items</span></span></div>
+            <p class="group-help">Clearly stated in the request.</p>
+            <ul id="confirmed-list"></ul><p class="empty-state" data-empty="confirmed">No confirmed requirements found.</p>
+          </section>
+          <section class="requirement-group unclear" aria-labelledby="unclear-heading">
+            <div class="group-heading"><h3 id="unclear-heading">Unclear</h3><span class="count-wrap"><span id="unclear-count" class="group-count">0</span><span class="count-label">items</span></span></div>
+            <p class="group-help">Mentioned, but more detail is needed.</p>
+            <ul id="unclear-list"></ul><p class="empty-state" data-empty="unclear">Nothing needs clarification.</p>
+          </section>
+          <section class="requirement-group missing" aria-labelledby="missing-heading">
+            <div class="group-heading"><h3 id="missing-heading">Missing</h3><span class="count-wrap"><span id="missing-count" class="group-count">0</span><span class="count-label">items</span></span></div>
+            <p class="group-help">Useful details not found in the request.</p>
+            <ul id="missing-list"></ul><p class="empty-state" data-empty="missing">No missing requirements found.</p>
+          </section>
+        </div>
       </section>
     </div>
   </main>
