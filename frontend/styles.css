@@ -135,6 +135,22 @@ button:disabled, textarea:disabled {
   opacity: 0.65;
 }
 
+#clear-button {
+  margin-top: 0.75rem;
+}
+
+#loading-progress {
+  display: block;
+  width: 100%;
+  height: 0.625rem;
+  margin-top: 0.5rem;
+  accent-color: var(--accent);
+}
+
+#loading-progress[hidden] {
+  display: none;
+}
+
 #error, #original {
   overflow-wrap: anywhere;
 }
@@ -198,6 +214,11 @@ h2 svg, #loading {
   font-size: 0.78rem;
   font-weight: 700;
   white-space: nowrap;
+}
+
+#analysis[data-mode="fallback"] .mode-badge {
+  background: #fff2dc;
+  color: #885500;
 }
 
 .project-type-label {
