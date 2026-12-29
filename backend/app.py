@@ -1,8 +1,10 @@
 from pathlib import Path
 
 from flask import Flask, jsonify, request
+from werkzeug.exceptions import BadRequest, RequestEntityTooLarge
 
 from .analysis import ANALYSIS_JSON_SCHEMA, MODEL_ID, SYSTEM_PROMPT
+from .brief import MAX_ANALYSIS_BODY_BYTES, MAX_BRIEF_BODY_BYTES, create_brief, validate_brief
 from .fallback import build_fallback_analysis
 from .validator import AnalysisValidationError, validate_analysis
 
@@ -75,3 +77,54 @@ def fallback_analysis_endpoint():
         return jsonify(error=str(error)), 400
 
     return jsonify(build_fallback_analysis(request_text))
+
+
+def _read_brief_json(limit):
+    request.max_content_length = limit
+    try:
+        data = request.get_json(silent=True)
+    except RequestEntityTooLarge as error:
+        raise ValueError("The JSON body exceeds the size limit for this endpoint.") from error
+    except BadRequest as error:
+        raise ValueError("The JSON request body could not be read completely.") from error
+    except RecursionError as error:
+        raise ValueError("The JSON body is nested too deeply.") from error
+    if not isinstance(data, dict):
+        raise ValueError("Expected a JSON object.")
+    return data
+
+
+def _brief_request_text(analysis):
+    if not isinstance(analysis, dict):
+        raise ValueError("original_analysis must be an F2 analysis object.")
+    return validate_request_text({"request_text": analysis.get("original_text")})
+
+
+def _brief_response(brief):
+    # Preserve lone surrogates accepted by F2 as JSON escapes, since they
+    # cannot be encoded directly in UTF-8.
+    body = app.json.dumps(brief, ensure_ascii=False, separators=(",", ":")).encode(
+        "utf-8", errors="backslashreplace",
+    )
+    if len(body) > MAX_BRIEF_BODY_BYTES:
+        raise ValueError("The normalized brief exceeds the size limit for validation.")
+    return app.response_class(body, mimetype="application/json")
+
+
+@app.post("/api/brief/create")
+def create_brief_endpoint():
+    try:
+        analysis = _read_brief_json(MAX_ANALYSIS_BODY_BYTES)
+        return _brief_response(create_brief(analysis, _brief_request_text(analysis)))
+    except ValueError as error:
+        return jsonify(error=str(error)), 400
+
+
+@app.post("/api/brief/validate")
+def validate_brief_endpoint():
+    try:
+        brief = _read_brief_json(MAX_BRIEF_BODY_BYTES)
+        request_text = _brief_request_text(brief.get("original_analysis"))
+        return _brief_response(validate_brief(brief, request_text))
+    except ValueError as error:
+        return jsonify(error=str(error)), 400
