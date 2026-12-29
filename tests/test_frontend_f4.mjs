@@ -119,7 +119,7 @@ function fallbackQuestions(brief) {
   };
 }
 
-function makeController({ llmCreate, fallbackImpl, validateQuestionImpl, createImpl, validateBriefImpl, timeoutOverrides } = {}) {
+function makeController({ llmCreate, fallbackImpl, validateQuestionImpl, createImpl, validateBriefImpl, timeoutOverrides, createEngineImpl } = {}) {
   const elements = new Map(selectors.map((selector) => [selector, new Element()]));
   elements.get("#unresponsive-notice").hidden = true;
   const documentRef = {
@@ -179,7 +179,10 @@ function makeController({ llmCreate, fallbackImpl, validateQuestionImpl, createI
       throw new Error(`Unexpected endpoint ${url}`);
     },
     getGpu: () => ({ requestAdapter: async () => ({}) }),
-    loadWebLLM: async () => ({ CreateMLCEngine: async () => { engineCreations += 1; return model; } }),
+    loadWebLLM: async () => ({ CreateMLCEngine: async (...args) => {
+      engineCreations += 1;
+      return createEngineImpl ? createEngineImpl(...args) : model;
+    } }),
     timeoutOverrides,
     sessionStorageRef: null,
   });
@@ -187,6 +190,14 @@ function makeController({ llmCreate, fallbackImpl, validateQuestionImpl, createI
 }
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+async function waitUntil(predicate, message) {
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    if (predicate()) return;
+    await tick();
+  }
+  assert.fail(message);
+}
 
 function findClass(root, className) {
   if (String(root.className ?? "").split(/\s+/).includes(className)) return root;
@@ -411,6 +422,71 @@ test("F2 waits through delayed F4 generation without treating lock contention as
   assert.deepEqual(app.controller.getClarificationQuestions(), []);
 });
 
+test("healthy cold model initialization may outlast the lock wait and still serves F4", async () => {
+  let finishInitialization;
+  const app = makeController({
+    timeoutOverrides: { engineWait: 10, model: 500 },
+    createEngineImpl: () => new Promise((resolve) => { finishInitialization = () => resolve(app.model); }),
+  });
+  await validate(app);
+  app.elements.get("#generate-questions-button").dispatch("click");
+  await waitUntil(() => finishInitialization, "F4 did not begin model initialization");
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(app.elements.get("#unresponsive-notice").hidden, true);
+  finishInitialization();
+  await waitUntil(() => app.elements.get("#questions-loading").hidden, "question generation did not settle");
+  await tick();
+  assert.equal(app.getEngineCreations(), 1);
+  assert.equal(app.elements.get("#unresponsive-notice").hidden, true);
+  assert.equal(app.controller.getClarificationQuestions().length, 1);
+});
+
+test("replacement F2 reuses the in-flight F4 cold initialization", async () => {
+  let finishInitialization;
+  const app = makeController({
+    timeoutOverrides: { engineWait: 10, model: 500 },
+    createEngineImpl: () => new Promise((resolve) => { finishInitialization = () => resolve(app.model); }),
+    llmCreate: async () => ({ choices: [{ message: { content: JSON.stringify({
+      project_type: "Replacement bakery site",
+      confirmed: [],
+      unclear: [{ requirement: "Budget", evidence: "Budget", reason: "Budget is open." }],
+      missing: [],
+    }) } }] }),
+  });
+  await validate(app);
+  app.elements.get("#generate-questions-button").dispatch("click");
+  await waitUntil(() => finishInitialization, "F4 did not begin model initialization");
+  const replacement = app.controller.submit("Replacement request with Budget details.");
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(app.elements.get("#unresponsive-notice").hidden, true);
+  assert.equal(app.getEngineCreations(), 1);
+  finishInitialization();
+  await replacement;
+  assert.equal(app.getEngineCreations(), 1);
+  assert.equal(app.getGenerationCalls(), 1);
+  assert.equal(app.elements.get("#unresponsive-notice").hidden, true);
+  assert.deepEqual(app.controller.getClarificationQuestions(), []);
+});
+
+test("a stalled cold initialization still times out and exposes Restart AI", async () => {
+  let finishInitialization;
+  const app = makeController({
+    timeoutOverrides: { engineWait: 5, model: 12 },
+    createEngineImpl: () => new Promise((resolve) => { finishInitialization = () => resolve(app.model); }),
+    llmCreate: async () => ({ choices: [{ message: { content: modelQuestionOutput() } }] }),
+  });
+  await validate(app);
+  app.elements.get("#generate-questions-button").dispatch("click");
+  await waitUntil(() => finishInitialization, "F4 did not begin model initialization");
+  const replacement = app.controller.submit("Replacement request with Budget details.");
+  await replacement;
+  assert.equal(app.getEngineCreations(), 1);
+  assert.equal(app.elements.get("#unresponsive-notice").hidden, false);
+  assert.equal(app.elements.get("#restart-ai-button").hidden, false);
+  finishInitialization();
+  await tick();
+});
+
 test("regeneration refreshes manual requirement labels and clears confirmed or deleted associations", async () => {
   const app = makeController({
     llmCreate: async () => ({
@@ -479,6 +555,36 @@ test("regeneration refreshes manual requirement labels and clears confirmed or d
   assert.deepEqual(manualLaunch.requirement_labels, []);
   assert.equal(manualLaunch.question, "Keep this launch question.");
   assert.equal(manualLaunch.selected, true);
+});
+
+test("validated brief immediately refreshes manual associations before question regeneration", async () => {
+  const app = makeController();
+  await validate(app);
+  app.elements.get("#add-question-button").dispatch("click");
+  const card = app.elements.get("#questions-list").lastElementChild;
+  const questionInput = card.querySelector("textarea");
+  questionInput.value = "Keep this manual question.";
+  questionInput.dispatch("input");
+  card.querySelector("select").value = "req-2";
+  card.querySelector("select").dispatch("change");
+  card.querySelector("input").checked = false;
+  card.querySelector("input").dispatch("change");
+  const manualId = app.controller.getClarificationQuestions()[0].id;
+
+  const row = app.elements.get("#brief-unclear-list").children[0];
+  row.querySelector("textarea").value = "Renamed and now confirmed budget requirement";
+  row.querySelector("textarea").dispatch("input");
+  row.querySelector("select").value = "confirmed";
+  row.querySelector("select").dispatch("change");
+  app.elements.get("#save-brief-button").dispatch("click");
+  await tick();
+
+  const retained = app.controller.getClarificationQuestions().find((item) => item.id === manualId);
+  assert.deepEqual(retained.requirement_ids, []);
+  assert.deepEqual(retained.requirement_labels, []);
+  assert.equal(retained.question, "Keep this manual question.");
+  assert.equal(retained.selected, false);
+  assert.equal(app.calls.some(({ url }) => url.startsWith("/api/questions/")), false);
 });
 
 test("stale question responses are ignored after a brief edit, Clear, or replacement analysis", async () => {

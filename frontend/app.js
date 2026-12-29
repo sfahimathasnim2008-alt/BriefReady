@@ -504,6 +504,22 @@ export function createAnalysisController({
     renderClarificationQuestions();
   }
 
+  function refreshManualQuestionAssociations(brief) {
+    const requirementById = new Map(brief.requirements.map((item) => [item.id, item]));
+    clarificationQuestions = clarificationQuestions.map((item) => {
+      if (!item.manual) return item;
+      const requirementIds = (item.requirement_ids ?? []).filter((id) => {
+        const requirement = requirementById.get(id);
+        return requirement && ["unclear", "missing"].includes(requirement.category);
+      });
+      return {
+        ...item,
+        requirement_ids: requirementIds,
+        requirement_labels: requirementIds.map((id) => requirementById.get(id).requirement),
+      };
+    });
+  }
+
   async function generateClarificationQuestions() {
     if (!hasCurrentValidatedBrief() || clarificationGenerating) return;
     const requestToken = ++clarificationRequestToken;
@@ -832,6 +848,8 @@ export function createAnalysisController({
       briefState = normalized;
       savedBriefState = copyBriefState(normalized);
       briefValidated = true;
+      refreshManualQuestionAssociations(normalized);
+      renderClarificationQuestions();
       renderBrief();
       if (briefError) briefError.hidden = true;
     } catch (failure) {
@@ -983,29 +1001,34 @@ export function createAnalysisController({
     if (engine) return engine;
     while (engineInitialization) {
       const previous = engineInitialization;
-      try {
-        await withTimeout(previous.done, timeout.engineWait, "A previous model initialization is still settling.");
-      } catch (failure) {
-        if (failure instanceof TimeoutError) markEngineUnresponsive();
-        throw failure;
-      }
+      const outcome = await Promise.race([
+        previous.done.then(() => "finished"),
+        previous.timedOut,
+      ]);
       if (!taskIsCurrent()) return null;
+      if (outcome === "timed-out") {
+        markEngineUnresponsive();
+        throw new TimeoutError("The earlier local AI model initialization timed out.");
+      }
       if (engine) return engine;
     }
 
     let resolveDone;
+    let resolveTimedOut;
     const record = {
       owner: task,
       cancelled: false,
       done: new Promise((resolve) => { resolveDone = resolve; }),
+      timedOut: new Promise((resolve) => { resolveTimedOut = () => resolve("timed-out"); }),
+      signalTimeout: () => resolveTimedOut(),
     };
     engineInitialization = record;
     const initialization = Promise.resolve().then(async () => {
       const adapter = await getGpu()?.requestAdapter();
-      if (record.cancelled || !taskIsCurrent()) throw new Error("Model initialization was cancelled.");
+      if (record.cancelled) throw new Error("Model initialization was cancelled.");
       if (!adapter) throw new Error("WebGPU is unavailable in this browser or device.");
       const webllm = await loadWebLLM();
-      if (record.cancelled || !taskIsCurrent()) throw new Error("Model initialization was cancelled.");
+      if (record.cancelled) throw new Error("Model initialization was cancelled.");
       return webllm.CreateMLCEngine(modelId, {
         initProgressCallback: (progressInfo) => {
           if (engineInitialization !== record || record.cancelled || !taskIsCurrent()) return;
@@ -1015,7 +1038,7 @@ export function createAnalysisController({
       });
     });
     record.promise = initialization.then(async (initializedEngine) => {
-      if (engineInitialization !== record || record.cancelled || !taskIsCurrent()) {
+      if (engineInitialization !== record || record.cancelled) {
         await safelyUnload(initializedEngine);
         throw new Error("Model initialization was cancelled.");
       }
@@ -1031,7 +1054,7 @@ export function createAnalysisController({
         record.promise,
         timeout.model,
         "Loading the local AI model timed out.",
-        () => { record.cancelled = true; },
+        () => { record.cancelled = true; record.signalTimeout(); },
       );
     } catch (failure) {
       record.cancelled = true;
