@@ -34,14 +34,22 @@ export function createFirebaseAuthAdapter({ auth, api }) {
   return {
     register: (email, password) => createUserWithEmailAndPassword(auth, email, password),
     login: (email, password) => signInWithEmailAndPassword(auth, email, password),
-    logout: () => signOut(auth),
+    logout: (ownerUser = null) => ownerUser && auth.currentUser !== ownerUser ? Promise.resolve(false) : signOut(auth),
     restoreSession: async () => auth.currentUser ?? null,
-    getIdToken: async (forceRefresh = false) => auth.currentUser?.getIdToken(forceRefresh) ?? null,
+    getIdToken: async (forceRefresh = false, ownerUser = null) => ownerUser?.getIdToken(forceRefresh) ?? null,
     getCurrentUser: () => auth.currentUser ?? null,
     onAuthStateChanged: (callback) => onAuthStateChanged(auth, callback),
     waitForInitialAuthState: () => new Promise((resolve) => {
       let unsubscribe = () => {};
-      unsubscribe = onAuthStateChanged(auth, (user) => { unsubscribe(); resolve(user); });
+      let settled = false;
+      const stop = onAuthStateChanged(auth, (user) => {
+        if (settled) return;
+        settled = true;
+        unsubscribe();
+        resolve(user);
+      });
+      unsubscribe = stop;
+      if (settled) unsubscribe();
     }),
   };
 }
@@ -84,17 +92,22 @@ export class StaleAuthRequestError extends Error {
 
 export function createAuthenticatedFetch(fetchImpl, authAdapter, onUnauthorized = () => {}, onServiceUnavailable = () => {}, getSessionContext = null, requireSessionContext = false) {
   const activeControllers = new Set();
-  const contextIsCurrent = (started) => {
+  const hasCurrentUserGetter = typeof authAdapter?.getCurrentUser === "function";
+  const readCurrentUser = () => {
+    try { return hasCurrentUserGetter ? authAdapter.getCurrentUser() ?? null : null; } catch { return null; }
+  };
+  const contextIsCurrent = (started, initiatingUser) => {
     if (!started) return !requireSessionContext;
     const current = getSessionContext?.();
-    const firebaseUser = authAdapter?.getCurrentUser?.();
+    const firebaseUser = readCurrentUser();
     return current?.generation === started.generation
       && current?.uid === started.uid
-      && (typeof authAdapter?.getCurrentUser !== "function" || firebaseUser?.uid === started.uid);
+      && (!hasCurrentUserGetter || (firebaseUser === initiatingUser && firebaseUser?.uid === started.uid));
   };
   const authenticatedFetch = async (url, options = {}) => {
     const started = getSessionContext?.() ?? null;
-    if (requireSessionContext && (!started || !started.uid)) {
+    const initiatingUser = readCurrentUser();
+    if (requireSessionContext && (!started?.uid || !hasCurrentUserGetter || !initiatingUser || initiatingUser.uid !== started.uid)) {
       throw new AuthError(401, "UNAUTHORIZED", "A verified account session is required for this request.");
     }
     const controller = new AbortController();
@@ -109,15 +122,26 @@ export function createAuthenticatedFetch(fetchImpl, authAdapter, onUnauthorized 
       return fetchImpl(url, { ...options, headers, signal: controller.signal });
     };
     const assertCurrentSession = () => {
-      if (!contextIsCurrent(started)) {
+      if (!contextIsCurrent(started, initiatingUser)) {
         controller.abort();
         throw new StaleAuthRequestError();
+      }
+    };
+    const dispatch = async (token) => {
+      assertCurrentSession();
+      try {
+        const response = await request(token);
+        assertCurrentSession();
+        return response;
+      } catch (failure) {
+        assertCurrentSession();
+        throw failure;
       }
     };
     try {
       let token;
       assertCurrentSession();
-      try { token = await authAdapter?.getIdToken?.(); } catch (failure) {
+      try { token = await authAdapter?.getIdToken?.(false, initiatingUser); } catch (failure) {
         assertCurrentSession();
         throw new AuthError(0, "TOKEN_ACQUISITION_UNAVAILABLE", failure?.message || "Your sign-in token is temporarily unavailable. Please retry.");
       }
@@ -125,33 +149,34 @@ export function createAuthenticatedFetch(fetchImpl, authAdapter, onUnauthorized 
       if (requireSessionContext && !token) {
         const failure = new AuthError(401, "UNAUTHORIZED", "A valid sign-in token is required for this request.");
         await onUnauthorized(failure, started);
+        assertCurrentSession();
         throw failure;
       }
-      let response = await request(token);
-      assertCurrentSession();
+      let response = await dispatch(token);
       if (response.status === 401) {
         const payload = await responseError(response);
         assertCurrentSession();
         if (payload.code === "TOKEN_EXPIRED") {
           let refreshedToken;
           assertCurrentSession();
-          try { refreshedToken = await authAdapter?.getIdToken?.(true); } catch (failure) {
+          try { refreshedToken = await authAdapter?.getIdToken?.(true, initiatingUser); } catch (failure) {
             assertCurrentSession();
             throw new AuthError(0, "TOKEN_ACQUISITION_UNAVAILABLE", failure?.message || "Your sign-in token is temporarily unavailable. Please retry.");
           }
           assertCurrentSession();
           if (!refreshedToken) {
             await onUnauthorized(new AuthError(401, "UNAUTHORIZED", "Your session expired. Log in again."), started);
+            assertCurrentSession();
             throw new AuthError(401, "UNAUTHORIZED", "Your session expired. Log in again.");
           }
-          response = await request(refreshedToken);
-          assertCurrentSession();
+          response = await dispatch(refreshedToken);
         }
         if (response.status === 401) {
           const finalPayload = await responseError(response);
           assertCurrentSession();
           const authFailure = new AuthError(401, finalPayload.code || payload.code || "UNAUTHORIZED", finalPayload.error);
           await onUnauthorized(authFailure, started);
+          assertCurrentSession();
           throw authFailure;
         }
       }
@@ -161,6 +186,7 @@ export function createAuthenticatedFetch(fetchImpl, authAdapter, onUnauthorized 
         if (payload.code === "AUTH_UNAVAILABLE") {
           const authFailure = new AuthError(503, payload.code, payload.error);
           await onServiceUnavailable(authFailure, started);
+          assertCurrentSession();
           throw authFailure;
         }
       }
@@ -231,6 +257,7 @@ export function createAuthController({ documentRef, authAdapter, authenticatedFe
     emailLabel.hidden = !user;
     emailLabel.textContent = user?.email ?? "";
     logoutButton.hidden = !user;
+    logoutButton.disabled = false;
     retryButton.hidden = true;
     showBanner("");
     const workspaceNotice = get("#workspace-auth-notice");
@@ -242,6 +269,23 @@ export function createAuthController({ documentRef, authAdapter, authenticatedFe
     uid: candidateUser?.uid ?? user?.uid ?? null,
     verified: Boolean(user && candidateUser?.uid === user.uid),
   });
+  const hasCurrentUserGetter = typeof authAdapter.getCurrentUser === "function";
+  const readFirebaseUser = () => {
+    try { return hasCurrentUserGetter ? authAdapter.getCurrentUser() ?? null : null; } catch { return null; }
+  };
+  const contextIsCurrent = (context) => Boolean(context
+    && context.generation === sessionGeneration
+    && context.uid === (candidateUser?.uid ?? user?.uid ?? null));
+  const firebaseUserOwnsContext = (context, ownerUser) => !hasCurrentUserGetter
+    || Boolean(ownerUser && ownerUser.uid === context?.uid && (!candidateUser || candidateUser === ownerUser));
+  const signOutStillOwned = (context, ownerUser) => {
+    if (contextIsCurrent(context)) {
+      if (!hasCurrentUserGetter) return true;
+      const current = readFirebaseUser();
+      return current === ownerUser || current === null;
+    }
+    return !candidateUser && !user && (!hasCurrentUserGetter || readFirebaseUser() === null);
+  };
   const validate = (name) => {
     const isLogin = name === "login";
     const email = get(isLogin ? "#login-email" : "#register-email").value.trim();
@@ -265,12 +309,15 @@ export function createAuthController({ documentRef, authAdapter, authenticatedFe
     submitting = true;
     const button = get(name === "login" ? "#login-submit" : "#register-submit");
     button.disabled = true;
+    const submitGeneration = sessionGeneration;
     button.textContent = name === "login" ? "Logging in…" : "Creating account…";
     try {
       const result = await authAdapter[name](values.email, values.password);
-      await verifyAndApply(result?.user ?? result);
+      const resultUser = result?.user ?? result;
+      if (hasCurrentUserGetter && readFirebaseUser() !== resultUser) return;
+      await verifyAndApply(resultUser);
     } catch (failure) {
-      showBanner(failure?.message || "Authentication failed. Check your details and try again.");
+      if (sessionGeneration === submitGeneration) showBanner(failure?.message || "Authentication failed. Check your details and try again.");
     } finally {
       submitting = false;
       button.disabled = false;
@@ -283,11 +330,18 @@ export function createAuthController({ documentRef, authAdapter, authenticatedFe
   get("#show-register").addEventListener("click", () => showForm("register"));
   get("#show-login").addEventListener("click", () => showForm("login"));
   logoutButton.addEventListener("click", async () => {
+    const context = getSessionContext();
+    const ownerUser = readFirebaseUser();
+    if (!contextIsCurrent(context) || !firebaseUserOwnsContext(context, ownerUser)) return;
     logoutButton.disabled = true;
-    try { await authAdapter.logout(); } catch (failure) { showBanner(failure.message || "Could not log out."); }
-    await verifyAndApply(null);
-    showForm("login");
-    logoutButton.disabled = false;
+    try { await authAdapter.logout(ownerUser); } catch (failure) {
+      if (signOutStillOwned(context, ownerUser)) showBanner(failure.message || "Could not log out.");
+    }
+    if (!signOutStillOwned(context, ownerUser)) return;
+    const clearing = verifyAndApply(null);
+    const clearingGeneration = sessionGeneration;
+    await clearing;
+    if (sessionGeneration === clearingGeneration && !candidateUser && !user) showForm("login");
   });
   documentRef.querySelectorAll?.("[data-password-toggle]").forEach((button) => {
     button.addEventListener("click", () => {
@@ -319,8 +373,10 @@ export function createAuthController({ documentRef, authAdapter, authenticatedFe
   const verifyAndApply = async (nextCandidate) => {
     const nextUid = nextCandidate?.uid ?? null;
     const currentUid = candidateUser?.uid ?? user?.uid ?? null;
-    if (nextUid && currentUid === nextUid && (verificationPromise || verifyingUid === nextUid)) return verificationPromise;
-    if (nextUid !== currentUid) {
+    const currentCandidate = candidateUser ?? user;
+    const sameCandidate = nextUid === currentUid && (!nextUid || nextCandidate === currentCandidate);
+    if (nextUid && sameCandidate && (verificationPromise || verifyingUid === nextUid)) return verificationPromise;
+    if (!sameCandidate) {
       const previous = candidateUser ?? user;
       sessionGeneration += 1;
       authenticatedFetch?.invalidateSession?.();
@@ -335,7 +391,10 @@ export function createAuthController({ documentRef, authAdapter, authenticatedFe
       logoutButton.hidden = true;
       retryButton.hidden = true;
       clearPasswordFields();
+      const transitionGeneration = sessionGeneration;
+      const transitionCandidate = candidateUser;
       await onSessionChange(previous, candidateUser);
+      if (transitionGeneration !== sessionGeneration || transitionCandidate !== candidateUser) return;
     } else if (!nextUid) {
       candidateUser = null;
       user = null;
@@ -370,7 +429,10 @@ export function createAuthController({ documentRef, authAdapter, authenticatedFe
         if (generation !== sessionGeneration || candidateUser?.uid !== uid) return;
         if (failure instanceof StaleAuthRequestError) return;
         if (failure instanceof AuthError && failure.status === 401) {
-          await verifyAndApply(null);
+          const clearing = verifyAndApply(null);
+          const clearingGeneration = sessionGeneration;
+          await clearing;
+          if (sessionGeneration !== clearingGeneration || candidateUser || user) return;
           showForm("login");
           showBanner("Your session expired. Log in again to continue.");
           return;
@@ -388,9 +450,15 @@ export function createAuthController({ documentRef, authAdapter, authenticatedFe
     }
   };
   const expireSession = async (failure = null, startedContext = null) => {
-    if (startedContext && (startedContext.generation !== sessionGeneration || startedContext.uid !== (candidateUser?.uid ?? user?.uid ?? null))) return;
-    try { await authAdapter.logout(); } catch {}
-    await verifyAndApply(null);
+    const context = startedContext ?? getSessionContext();
+    const ownerUser = readFirebaseUser();
+    if (!contextIsCurrent(context) || !firebaseUserOwnsContext(context, ownerUser)) return;
+    try { await authAdapter.logout(ownerUser); } catch {}
+    if (!signOutStillOwned(context, ownerUser)) return;
+    const clearing = verifyAndApply(null);
+    const clearingGeneration = sessionGeneration;
+    await clearing;
+    if (sessionGeneration !== clearingGeneration || candidateUser || user) return;
     showForm("login");
     showBanner(failure?.message || "Your session expired. Log in again to continue.");
   };
@@ -402,11 +470,12 @@ export function createAuthController({ documentRef, authAdapter, authenticatedFe
       ? await authAdapter.waitForInitialAuthState()
       : await authAdapter.restoreSession();
     unsubscribe = authAdapter.onAuthStateChanged?.((nextUser) => {
-      const firebaseUser = authAdapter.getCurrentUser?.();
-      if (typeof authAdapter.getCurrentUser === "function" && (firebaseUser?.uid ?? null) !== (nextUser?.uid ?? null)) return;
-      if ((nextUser?.uid ?? null) !== (candidateUser?.uid ?? user?.uid ?? null)) void verifyAndApply(nextUser);
+      const firebaseUser = readFirebaseUser();
+      if (hasCurrentUserGetter && firebaseUser !== (nextUser ?? null)) return;
+      const currentCandidate = candidateUser ?? user;
+      if ((nextUser?.uid ?? null) !== (currentCandidate?.uid ?? null) || (nextUser ?? null) !== (currentCandidate ?? null)) void verifyAndApply(nextUser);
     });
-    await verifyAndApply(initialUser);
+    await verifyAndApply(hasCurrentUserGetter ? readFirebaseUser() : initialUser);
   }).catch((failure) => {
     showBanner(failure?.message || "Could not restore your session. Please log in.");
     retryButton.hidden = false;

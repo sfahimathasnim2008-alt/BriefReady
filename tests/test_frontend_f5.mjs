@@ -97,7 +97,7 @@ function createAnalysisHarness({ sessionStorageRef = null, getSessionContext = n
   };
   documentRef.activeElement = documentRef.body;
   for (const element of elements.values()) element.ownerDocument = documentRef;
-  elements.get("#request-form").querySelector = () => new Element("button");
+  elements.get("#request-form").querySelector = () => { const button = new Element("button"); button.ownerDocument = documentRef; return button; };
   const createBrief = (data) => ({
     project_title: data.project_type,
     original_analysis: structuredClone(data),
@@ -136,7 +136,7 @@ function createProductionDocument() {
   };
   documentRef.activeElement = documentRef.body;
   for (const element of elements.values()) element.ownerDocument = documentRef;
-  elements.get("#request-form").querySelector = () => new Element("button");
+  elements.get("#request-form").querySelector = () => { const button = new Element("button"); button.ownerDocument = documentRef; return button; };
   return { documentRef, elements };
 }
 
@@ -439,6 +439,129 @@ test("production application bootstrap ignores a late 401 after switching accoun
   assert.equal(signouts, 0);
 });
 
+test("production bootstrap binds asynchronous initial and forced tokens to the captured Firebase User", async () => {
+  let currentUser;
+  let authObserver;
+  const tokenCalls = [];
+  let finishInitialToken;
+  let finishForcedToken;
+  let aCalls = 0;
+  const userA = {
+    uid: "account-a", email: "a@example.com",
+    getIdToken(forceRefresh) {
+      tokenCalls.push({ owner: this, forceRefresh });
+      aCalls += 1;
+      if (aCalls === 2) return new Promise((resolve) => { finishInitialToken = () => resolve("account-a-late-token"); });
+      if (forceRefresh) return new Promise((resolve) => { finishForcedToken = () => resolve("account-a-late-refresh"); });
+      return Promise.resolve("account-a-token");
+    },
+  };
+  const userB = { uid: "account-b", email: "b@example.com", getIdToken: async function tokenForB(forceRefresh) { tokenCalls.push({ owner: this, forceRefresh }); return "account-b-token"; } };
+  const userAAgain = {
+    uid: "account-a", email: "a-again@example.com",
+    getIdToken(forceRefresh) {
+      tokenCalls.push({ owner: this, forceRefresh });
+      if (forceRefresh) return new Promise((resolve) => { finishForcedToken = () => resolve("account-a-again-refreshed"); });
+      return Promise.resolve("account-a-again-token");
+    },
+  };
+  const userAThird = { uid: "account-a", email: "a-third@example.com", getIdToken: async function tokenForAThird(forceRefresh) { tokenCalls.push({ owner: this, forceRefresh }); return "account-a-third-token"; } };
+  currentUser = userA;
+  const auth = { get currentUser() { return currentUser; } };
+  const authAdapter = createFirebaseAuthAdapter({
+    auth,
+    api: {
+      createUserWithEmailAndPassword: async () => ({}),
+      signInWithEmailAndPassword: async () => ({}),
+      signOut: async () => {},
+      onAuthStateChanged: (_auth, callback) => { authObserver = callback; callback(currentUser); return () => {}; },
+    },
+  });
+  const observed = [];
+  const { documentRef } = createProductionDocument();
+  const runtime = bootstrapApplication({ documentRef, authAdapter, fetchImpl: async (url, options) => {
+    observed.push({ url, token: options.headers.get("Authorization") });
+    if (url === "/api/auth/me") {
+      const uid = options.headers.get("Authorization")?.includes("account-b-token") ? "account-b" : "account-a";
+      return httpResponse(200, { uid, email: uid === "account-b" ? userB.email : currentUser.email });
+    }
+    if (url === "/api/brief/validate") return httpResponse(401, { error: "Session expired.", code: "TOKEN_EXPIRED" });
+    return httpResponse(200, {});
+  } });
+  await runtime.authController.ready;
+
+  const initialRace = runtime.authenticatedFetch("/api/brief/validate", { method: "POST" });
+  for (let attempt = 0; attempt < 100 && !finishInitialToken; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(typeof finishInitialToken, "function", "the initial token call should be pending for captured User A");
+  currentUser = userB;
+  authObserver(userB);
+  currentUser = userAAgain;
+  authObserver(userAAgain);
+  for (let attempt = 0; attempt < 100 && runtime.authController.getUser()?.email !== userAAgain.email; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(runtime.authController.getUser()?.email, userAAgain.email);
+  finishInitialToken();
+  await assert.rejects(initialRace, StaleAuthRequestError);
+  assert.equal(observed.filter(({ url }) => url === "/api/brief/validate").length, 0);
+  assert.equal(tokenCalls.some(({ owner, forceRefresh }) => owner === userA && forceRefresh === false), true);
+
+  const forcedRace = runtime.authenticatedFetch("/api/brief/validate", { method: "POST" });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(observed.filter(({ url }) => url === "/api/brief/validate").length, 1);
+  for (let attempt = 0; attempt < 100 && !finishForcedToken; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(typeof finishForcedToken, "function", "forced refresh should be pending for the captured User");
+  currentUser = userB;
+  authObserver(userB);
+  currentUser = userAThird;
+  authObserver(userAThird);
+  for (let attempt = 0; attempt < 100 && runtime.authController.getUser()?.email !== userAThird.email; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(runtime.authController.getUser()?.email, userAThird.email);
+  finishForcedToken();
+  await assert.rejects(forcedRace, StaleAuthRequestError);
+  assert.equal(observed.filter(({ url }) => url === "/api/brief/validate").length, 1);
+  assert.equal(tokenCalls.some(({ owner, forceRefresh }) => owner === userAAgain && forceRefresh === true), true);
+  assert.equal(runtime.authController.getUser()?.email, userAThird.email);
+});
+
+test("Account A expiry sign-out completing after Account B verifies leaves B workspace intact", async () => {
+  const createUser = (uid, email) => ({ uid, email, getIdToken: async () => `${uid}-token` });
+  let currentUser = createUser("account-a", "a@example.com");
+  let authObserver;
+  let finishSignOut;
+  const auth = { get currentUser() { return currentUser; } };
+  const authAdapter = createFirebaseAuthAdapter({
+    auth,
+    api: {
+      createUserWithEmailAndPassword: async () => ({}),
+      signInWithEmailAndPassword: async () => ({}),
+      signOut: () => new Promise((resolve) => { finishSignOut = resolve; }),
+      onAuthStateChanged: (_auth, callback) => { authObserver = callback; callback(currentUser); return () => {}; },
+    },
+  });
+  const { documentRef, elements } = createProductionDocument();
+  const runtime = bootstrapApplication({ documentRef, authAdapter, fetchImpl: async (url, options) => {
+    if (url === "/api/auth/me") return httpResponse(200, { uid: options.headers.get("Authorization").includes("account-b") ? "account-b" : "account-a", email: currentUser.email });
+    return httpResponse(200, {});
+  } });
+  await runtime.authController.ready;
+  const accountAContext = runtime.authController.getSessionContext();
+  const expiry = runtime.authController.expireSession(new AuthError(401, "UNAUTHORIZED", "Account A expired"), accountAContext);
+  while (!finishSignOut) await new Promise((resolve) => setTimeout(resolve, 0));
+  currentUser = createUser("account-b", "b@example.com");
+  authObserver(currentUser);
+  for (let attempt = 0; attempt < 20 && runtime.authController.getUser()?.uid !== "account-b"; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(elements.get("#workspace").hidden, false);
+  assert.equal(elements.get("#auth-gate").hidden, true);
+  assert.equal(elements.get("#auth-user-email").textContent, "b@example.com");
+  finishSignOut();
+  await expiry;
+  assert.equal(runtime.authController.getUser()?.uid, "account-b");
+  assert.equal(elements.get("#workspace").hidden, false);
+  assert.equal(elements.get("#auth-gate").hidden, true);
+  assert.equal(elements.get("#auth-user-email").textContent, "b@example.com");
+  assert.equal(elements.get("#auth-banner").hidden, true);
+  assert.equal(elements.get("#logout-button").disabled, false);
+});
+
 test("temporary token refresh network failures preserve the session", async () => {
   let signouts = 0;
   let requests = 0;
@@ -545,7 +668,8 @@ test("Firebase adapter accepts shared config plumbing without storing ID tokens"
     api,
   });
   assert.equal(passedConfig.authDomain, "example.test");
-  assert.equal((await firebaseAuth.getIdToken()), "firebase-token");
+  const capturedUser = authObject.currentUser;
+  assert.equal((await firebaseAuth.getIdToken(false, capturedUser)), "firebase-token");
   assert.equal((await firebaseAuth.restoreSession()).email, "a@example.com");
   assert.equal(createFirebaseAuthAdapter({ auth: authObject, api }).getIdToken instanceof Function, true);
 });
@@ -769,7 +893,8 @@ test("initial SDK token failures are typed and stop F2/F4 fallback traffic witho
   let signouts = 0;
   const session = { generation: 30, uid: "signed-in", verified: true };
   const authController = { getSessionContext: () => session, expireSession: () => { signouts += 1; } };
-  const failingAdapter = adapter({ getIdToken: async () => { throw new Error("token endpoint offline"); } });
+  const currentUser = { uid: "signed-in" };
+  const failingAdapter = adapter({ getCurrentUser: () => currentUser, getIdToken: async () => { throw new Error("token endpoint offline"); } });
   const f2Calls = [];
   const f2 = createAnalysisHarness({ fetchImpl: createApplicationAuthenticatedFetch(async (url) => {
     f2Calls.push(url);
@@ -808,9 +933,10 @@ test("initial SDK token failures are typed and stop F2/F4 fallback traffic witho
 test("forced SDK token refresh failures stop F2/F4 fallback traffic without logout", async () => {
   let signouts = 0;
   const createRuntime = (fetchImpl) => {
+    const currentUser = { uid: "refresh-user", email: "refresh@example.com" };
     const authAdapter = adapter({
-      waitForInitialAuthState: async () => ({ uid: "refresh-user", email: "refresh@example.com" }),
-      getCurrentUser: () => ({ uid: "refresh-user", email: "refresh@example.com" }),
+      waitForInitialAuthState: async () => currentUser,
+      getCurrentUser: () => currentUser,
       getIdToken: async (force = false) => {
         if (force) throw new Error("refresh token endpoint offline");
         return "valid-token";
