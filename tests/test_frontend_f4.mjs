@@ -35,15 +35,6 @@ class Element {
     }
     return null;
   }
-  querySelectorAll(selector) {
-    const matches = [];
-    for (const child of this.children) {
-      if (selector === "textarea" && child.tagName === "TEXTAREA") matches.push(child);
-      if (selector === "input[type=checkbox]" && child.tagName === "INPUT" && child.type === "checkbox") matches.push(child);
-      matches.push(...(child.querySelectorAll?.(selector) ?? []));
-    }
-    return matches;
-  }
 }
 
 const analysis = {
@@ -53,6 +44,26 @@ const analysis = {
   confirmed: [{ requirement: "Show a menu", evidence: "a bakery site" }],
   unclear: [{ requirement: "Affordable budget", evidence: "budget is still open", reason: "The expected range is unclear." }],
   missing: [{ requirement: "Launch date", reason: "The launch date was not provided." }],
+};
+
+const questionSchema = {
+  type: "object",
+  properties: {
+    questions: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          requirement_ids: { type: "array", items: { type: "string", minLength: 1 } },
+          question: { type: "string", minLength: 1 },
+        },
+        required: ["requirement_ids", "question"],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ["questions"],
+  additionalProperties: false,
 };
 
 const selectors = [
@@ -92,7 +103,23 @@ function response(status, body) {
   return { ok: status >= 200 && status < 300, status, json: async () => body };
 }
 
-function makeController({ generateQuestionsImpl, createImpl, validateImpl } = {}) {
+function modelQuestionOutput(ids = ["req-2", "req-3"]) {
+  return JSON.stringify({ questions: [{ requirement_ids: ids, question: "What details should we confirm?" }] });
+}
+
+function fallbackQuestions(brief) {
+  return {
+    generation_mode: "fallback",
+    questions: brief.requirements.filter((item) => ["unclear", "missing"].includes(item.category)).map((item, index) => ({
+      id: `q-${index + 1}`,
+      requirement_ids: [item.id],
+      question: `Could you clarify ${item.requirement}?`,
+      source: "fallback",
+    })),
+  };
+}
+
+function makeController({ llmCreate, fallbackImpl, validateQuestionImpl, createImpl, validateBriefImpl } = {}) {
   const elements = new Map(selectors.map((selector) => [selector, new Element()]));
   const documentRef = {
     body: new Element("body"),
@@ -112,6 +139,14 @@ function makeController({ generateQuestionsImpl, createImpl, validateImpl } = {}
     return button;
   };
   const calls = [];
+  let generationCalls = 0;
+  let engineCreations = 0;
+  const model = {
+    chat: { completions: { create: async (options) => {
+      generationCalls += 1;
+      return llmCreate ? llmCreate(options, generationCalls) : { choices: [{ message: { content: modelQuestionOutput() } }] };
+    } } },
+  };
   const controller = createAnalysisController({
     documentRef,
     fetchImpl: async (url, options = {}) => {
@@ -126,15 +161,27 @@ function makeController({ generateQuestionsImpl, createImpl, validateImpl } = {}
         return response(200, { ...analysis, original_text: body.request_text, analysis_mode: "fallback" });
       }
       if (url === "/api/brief/create") return createImpl ? createImpl(options) : response(200, createBrief(JSON.parse(options.body)));
-      if (url === "/api/brief/validate") return validateImpl ? validateImpl(options) : response(200, JSON.parse(options.body));
+      if (url === "/api/brief/validate") return validateBriefImpl ? validateBriefImpl(options) : response(200, JSON.parse(options.body));
+      if (url === "/api/questions/config") return response(200, { model_id: MODEL_ID, system_prompt: "Write focused clarification questions.", json_schema: questionSchema });
+      if (url === "/api/questions/fallback") {
+        const brief = JSON.parse(options.body);
+        return fallbackImpl ? fallbackImpl(brief, options) : response(200, fallbackQuestions(brief));
+      }
+      if (url === "/api/questions/validate") {
+        const body = JSON.parse(options.body);
+        if (validateQuestionImpl) return validateQuestionImpl(body, options);
+        return response(200, {
+          generation_mode: "ai",
+          questions: body.questions.map((item, index) => ({ id: `q-${index + 1}`, ...item, source: "ai" })),
+        });
+      }
       throw new Error(`Unexpected endpoint ${url}`);
     },
-    getGpu: () => null,
-    loadWebLLM: async () => ({}),
-    generateQuestionsImpl,
+    getGpu: () => ({ requestAdapter: async () => ({}) }),
+    loadWebLLM: async () => ({ CreateMLCEngine: async () => { engineCreations += 1; return model; } }),
     sessionStorageRef: null,
   });
-  return { controller, elements, calls };
+  return { controller, elements, calls, model, getGenerationCalls: () => generationCalls, getEngineCreations: () => engineCreations };
 }
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -153,132 +200,216 @@ async function validate({ controller, elements }, input = analysis) {
   await tick();
   elements.get("#save-brief-button").dispatch("click");
   await tick();
+  assert.equal(elements.get("#brief-status").textContent, "Validated");
 }
 
-test("questions generate from validated unclear and missing requirements with source and counts", async () => {
-  const { controller, elements } = makeController();
-  assert.equal(elements.get("#generate-questions-button").disabled, true);
-  assert.match(elements.get("#questions-hint").textContent, /validate the current brief/);
-  await validate({ controller, elements });
-  assert.equal(elements.get("#generate-questions-button").disabled, false);
-  elements.get("#generate-questions-button").dispatch("click");
+test("AI flow loads question config, sends unresolved IDs only, and validates against the complete F3 brief", async () => {
+  let modelOptions;
+  let submitted;
+  const app = makeController({
+    llmCreate: async (options) => { modelOptions = options; return { choices: [{ message: { content: modelQuestionOutput(["req-2", "req-3"]) } }] }; },
+    validateQuestionImpl: (body) => {
+      submitted = body;
+      return response(200, {
+        generation_mode: "ai",
+        questions: body.questions.map((item, index) => ({ id: `q-${index + 1}`, ...item, source: "ai" })),
+      });
+    },
+  });
+  await validate(app);
+  const completeBrief = app.controller.getBriefState();
+  app.elements.get("#generate-questions-button").dispatch("click");
   await tick();
 
-  const questions = controller.getClarificationQuestions();
-  assert.equal(questions.length, 2);
-  assert.equal(questions[0].question, "What is your expected project budget range?");
-  assert.equal(questions[0].requirement_label, "Affordable budget");
-  assert.equal(questions[0].source, "fallback");
-  assert.equal(elements.get("#questions-total-count").textContent, "2");
-  assert.equal(elements.get("#questions-selected-count").textContent, "2");
-  assert.equal(findClass(elements.get("#questions-list"), "question-source").textContent, "Fallback");
+  const configCall = app.calls.find(({ url }) => url === "/api/questions/config");
+  const validateCall = app.calls.find(({ url }) => url === "/api/questions/validate");
+  assert.equal(configCall.options.method, "GET");
+  assert.ok(validateCall);
+  assert.equal(app.calls.some(({ url }) => url === "/api/questions/fallback"), false);
+  const promptInput = JSON.parse(modelOptions.messages[1].content);
+  assert.deepEqual(promptInput, { requirements: [
+    { id: "req-2", category: "unclear", requirement: "Affordable budget", reason: "The expected range is unclear." },
+    { id: "req-3", category: "missing", requirement: "Launch date", reason: "The launch date was not provided." },
+  ] });
+  assert.equal(modelOptions.messages[0].content, "Write focused clarification questions.");
+  assert.deepEqual(Object.keys(submitted).sort(), ["brief", "questions"]);
+  assert.deepEqual(submitted.brief, completeBrief);
+  assert.deepEqual(submitted.questions, [{ requirement_ids: ["req-2", "req-3"], question: "What details should we confirm?" }]);
+  const question = app.controller.getClarificationQuestions()[0];
+  assert.deepEqual(question.requirement_ids, ["req-2", "req-3"]);
+  assert.deepEqual(question.requirement_labels, ["Affordable budget", "Launch date"]);
+  assert.equal(question.source, "ai");
+  assert.equal(findClass(app.elements.get("#questions-list"), "question-source").textContent, "AI");
+});
 
-  const firstCard = elements.get("#questions-list").children[0];
-  const checkbox = firstCard.querySelector("input");
+test("invalid AI output gets one corrective retry then uses the fallback API", async () => {
+  let fallbackBody;
+  const app = makeController({
+    llmCreate: async (_options, call) => ({ choices: [{ message: { content: call === 1 ? "{bad json" : "still not json" } }] }),
+    fallbackImpl: (brief) => {
+      fallbackBody = brief;
+      return response(200, fallbackQuestions(brief));
+    },
+  });
+  await validate(app);
+  const brief = app.controller.getBriefState();
+  app.elements.get("#generate-questions-button").dispatch("click");
+  await tick();
+  assert.equal(app.getGenerationCalls(), 2);
+  assert.equal(app.calls.filter(({ url }) => url === "/api/questions/validate").length, 0);
+  assert.equal(app.calls.filter(({ url }) => url === "/api/questions/fallback").length, 1);
+  assert.deepEqual(fallbackBody, brief);
+  assert.equal(findClass(app.elements.get("#questions-list"), "question-source").textContent, "Fallback");
+});
+
+test("HTTP 400 from fallback shows an error and preserves previously displayed questions", async () => {
+  let failFallback = false;
+  const app = makeController({
+    llmCreate: async () => ({ choices: [{ message: { content: "not json" } }] }),
+    fallbackImpl: (brief) => failFallback
+      ? response(400, { error: "Brief contains an invalid requirement." })
+      : response(200, fallbackQuestions(brief)),
+  });
+  await validate(app);
+  app.elements.get("#generate-questions-button").dispatch("click");
+  await tick();
+  const initialQuestions = app.controller.getClarificationQuestions();
+  failFallback = true;
+  app.elements.get("#generate-questions-button").dispatch("click");
+  await tick();
+  assert.deepEqual(app.controller.getClarificationQuestions(), initialQuestions);
+  assert.match(app.elements.get("#questions-error").textContent, /invalid requirement/);
+});
+
+test("unsaved brief edits block generation, and an empty unresolved brief skips AI and APIs", async () => {
+  const app = makeController();
+  await validate(app);
+  app.elements.get("#brief-title").value = "Edited title";
+  app.elements.get("#brief-title").dispatch("input");
+  assert.equal(app.elements.get("#generate-questions-button").disabled, true);
+  app.elements.get("#generate-questions-button").dispatch("click");
+  assert.equal(app.calls.some(({ url }) => url === "/api/questions/config"), false);
+  app.elements.get("#save-brief-button").dispatch("click");
+  await tick();
+  app.elements.get("#generate-questions-button").dispatch("click");
+  await tick();
+
+  const noUnresolvedData = { ...analysis, confirmed: [{ requirement: "Show a menu", evidence: "a bakery site" }], unclear: [], missing: [] };
+  const empty = makeController();
+  await validate(empty, noUnresolvedData);
+  empty.elements.get("#generate-questions-button").dispatch("click");
+  await tick();
+  assert.equal(empty.getGenerationCalls(), 0);
+  assert.equal(empty.calls.some(({ url }) => url.startsWith("/api/questions/")), false);
+  assert.match(empty.elements.get("#questions-empty").textContent, /no unclear or missing requirements/);
+});
+
+test("editing generated question changes its source to Manual while select, add, associations, and delete work", async () => {
+  const app = makeController({ llmCreate: async () => ({ choices: [{ message: { content: modelQuestionOutput(["req-2", "req-3"]) } }] }) });
+  await validate(app);
+  app.elements.get("#generate-questions-button").dispatch("click");
+  await tick();
+  const card = app.elements.get("#questions-list").children[0];
+  const checkbox = card.querySelector("input");
   checkbox.checked = false;
   checkbox.dispatch("change");
-  assert.equal(elements.get("#questions-selected-count").textContent, "1");
-  const questionInput = firstCard.querySelector("textarea");
-  questionInput.value = "What budget range\nshould we plan for?";
-  questionInput.dispatch("input");
-  assert.equal(findClass(firstCard, "question-source").textContent, "Edited Draft");
-  assert.equal(controller.getClarificationQuestions()[0].question, "What budget range\nshould we plan for?");
+  assert.equal(app.elements.get("#questions-selected-count").textContent, "0");
+  const textarea = card.querySelector("textarea");
+  textarea.value = "What should we confirm?\nPlease include examples.";
+  textarea.dispatch("input");
+  assert.equal(findClass(card, "question-source").textContent, "Manual");
+  assert.equal(app.controller.getClarificationQuestions()[0].source, "manual");
 
-  elements.get("#add-question-button").dispatch("click");
-  const manual = controller.getClarificationQuestions().at(-1);
-  assert.equal(manual.source, "manual");
-  assert.equal(findClass(elements.get("#questions-list").lastElementChild, "question-source").textContent, "Manual");
-  const manualCard = elements.get("#questions-list").lastElementChild;
+  app.elements.get("#add-question-button").dispatch("click");
+  const manualCard = app.elements.get("#questions-list").lastElementChild;
+  assert.equal(findClass(manualCard, "question-source").textContent, "Manual");
   const selector = manualCard.querySelector("select");
-  assert.ok(selector);
-  selector.value = questions[1].requirement_id;
+  selector.value = "req-3";
   selector.dispatch("change");
-  assert.equal(controller.getClarificationQuestions().at(-1).requirement_label, "Launch date");
-  manualCard.querySelector("textarea").value = "When should\nwe launch?";
-  manualCard.querySelector("textarea").dispatch("input");
-  assert.equal(controller.getClarificationQuestions().at(-1).question, "When should\nwe launch?");
+  assert.deepEqual(app.controller.getClarificationQuestions().at(-1).requirement_ids, ["req-3"]);
+  assert.equal(manualCard.querySelector("textarea").tagName, "TEXTAREA");
   manualCard.querySelector("button").dispatch("click");
-  assert.equal(elements.get("#questions-total-count").textContent, "2");
+  assert.equal(app.elements.get("#questions-total-count").textContent, "1");
+  assert.equal(app.controller.getClarificationQuestions()[0].requirement_ids.join(","), "req-2,req-3");
 });
 
-test("AI requirements get AI question labels and no-candidate briefs show a clear empty state", async () => {
-  const aiData = { ...analysis, analysis_mode: "ai" };
-  const ai = makeController();
-  await validate(ai, aiData);
-  ai.elements.get("#generate-questions-button").dispatch("click");
-  await tick();
-  assert.equal(findClass(ai.elements.get("#questions-list"), "question-source").textContent, "AI");
-
-  const noItemsData = { ...analysis, confirmed: [], unclear: [], missing: [] };
-  const noItems = makeController();
-  await validate(noItems, noItemsData);
-  noItems.elements.get("#generate-questions-button").dispatch("click");
-  await tick();
-  assert.match(noItems.elements.get("#questions-empty").textContent, /no unclear or missing requirements/);
-  assert.equal(noItems.elements.get("#questions-total-count").textContent, "0");
-});
-
-test("duplicate generation is prevented and stale generation is discarded on Clear", async () => {
-  let generationCalls = 0;
-  let resolveGeneration;
-  const { controller, elements } = makeController({ generateQuestionsImpl: () => {
-    generationCalls += 1;
-    return new Promise((resolve) => { resolveGeneration = resolve; });
+test("F2 and F4 serialize access to the same WebLLM generation engine", async () => {
+  let resolveFirstGeneration;
+  let active = 0;
+  let maxActive = 0;
+  const app = makeController({ llmCreate: async (_options, call) => {
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    if (call === 1) {
+      return new Promise((resolve) => {
+        resolveFirstGeneration = () => {
+          active -= 1;
+          resolve({ choices: [{ message: { content: modelQuestionOutput() } }] });
+        };
+      });
+    }
+    active -= 1;
+    return { choices: [{ message: { content: JSON.stringify({
+      project_type: "Replacement bakery site",
+      confirmed: [],
+      unclear: [{ requirement: "Budget", evidence: "Budget", reason: "Budget is open." }],
+      missing: [],
+    }) } }] };
   } });
-  await validate({ controller, elements });
-  elements.get("#generate-questions-button").dispatch("click");
-  elements.get("#generate-questions-button").dispatch("click");
-  assert.equal(generationCalls, 1);
-  assert.equal(elements.get("#questions-loading").hidden, false);
-  controller.clear();
-  resolveGeneration([{ question: "Stale question", requirement_id: "req-2", source: "fallback" }]);
+  await validate(app);
+  app.elements.get("#generate-questions-button").dispatch("click");
   await tick();
-  assert.deepEqual(controller.getClarificationQuestions(), []);
-  assert.equal(elements.get("#questions-outdated").hidden, true);
-  assert.equal(elements.get("#questions-loading").hidden, true);
-  assert.equal(elements.get("#generate-questions-button").disabled, true);
+  assert.equal(app.getGenerationCalls(), 1);
+  const replacement = app.controller.submit("Replacement request with Budget details.");
+  await tick();
+  assert.equal(app.getGenerationCalls(), 1);
+  resolveFirstGeneration();
+  await replacement;
+  await tick();
+  assert.equal(app.getGenerationCalls(), 2);
+  assert.equal(maxActive, 1);
+  assert.equal(app.getEngineCreations(), 1);
+  assert.deepEqual(app.controller.getClarificationQuestions(), []);
 });
 
-test("pending questions are discarded when a replacement analysis starts", async () => {
-  let resolveGeneration;
-  let generationCalls = 0;
-  const { controller, elements } = makeController({ generateQuestionsImpl: (requirements) => {
-    generationCalls += 1;
-    if (generationCalls > 1) return requirements.map((item) => ({
-      requirement_id: item.id,
-      requirement_label: item.requirement,
-      source: item.source,
-      question: `Could you clarify ${item.requirement}?`,
-    }));
-    return new Promise((resolve) => { resolveGeneration = resolve; });
-  } });
-  await validate({ controller, elements });
-  elements.get("#generate-questions-button").dispatch("click");
-  await controller.submit("A replacement bakery brief with a budget and launch date.");
+test("stale question responses are ignored after a brief edit, Clear, or replacement analysis", async () => {
+  let resolveFallback;
+  let fallbackCalls = 0;
+  const app = makeController({
+    llmCreate: async () => ({ choices: [{ message: { content: "invalid" } }] }),
+    fallbackImpl: (brief) => {
+      fallbackCalls += 1;
+      return fallbackCalls === 1
+        ? response(200, fallbackQuestions(brief))
+        : new Promise((resolve) => { resolveFallback = () => resolve(response(200, fallbackQuestions(brief))); });
+    },
+  });
+  await validate(app);
+  app.elements.get("#generate-questions-button").dispatch("click");
   await tick();
-  assert.deepEqual(controller.getClarificationQuestions(), []);
-  resolveGeneration([{ requirement_id: "req-2", question: "Old question", source: "fallback" }]);
-  await tick();
-  assert.deepEqual(controller.getClarificationQuestions(), []);
-  assert.equal(elements.get("#questions-outdated").hidden, true);
-  assert.equal(elements.get("#generate-questions-button").disabled, true);
-});
+  const oldQuestions = app.controller.getClarificationQuestions();
 
-test("questions become outdated after brief edits and replacement analysis clears them", async () => {
-  const { controller, elements } = makeController();
-  await validate({ controller, elements });
-  elements.get("#generate-questions-button").dispatch("click");
+  app.elements.get("#generate-questions-button").dispatch("click");
   await tick();
-  assert.equal(elements.get("#questions-outdated").hidden, true);
-
-  elements.get("#brief-title").value = "Updated bakery title";
-  elements.get("#brief-title").dispatch("input");
-  assert.equal(elements.get("#questions-outdated").hidden, false);
-  assert.equal(elements.get("#generate-questions-button").disabled, true);
-
-  await controller.submit("Replacement request. Budget is undecided. Launch date is open.");
+  app.elements.get("#brief-title").value = "Changed during generation";
+  app.elements.get("#brief-title").dispatch("input");
+  resolveFallback();
   await tick();
-  assert.deepEqual(controller.getClarificationQuestions(), []);
-  assert.equal(elements.get("#questions-outdated").hidden, true);
-  assert.equal(elements.get("#questions-total-count").textContent, "0");
+  assert.deepEqual(app.controller.getClarificationQuestions(), oldQuestions);
+
+  app.elements.get("#save-brief-button").dispatch("click");
+  await tick();
+  app.elements.get("#generate-questions-button").dispatch("click");
+  await tick();
+  const cleared = app.controller.clear();
+  resolveFallback();
+  await cleared;
+  await tick();
+  assert.deepEqual(app.controller.getClarificationQuestions(), []);
+  assert.equal(app.elements.get("#questions-outdated").hidden, true);
+
+  await app.controller.submit("Replacement brief with budget and launch date.");
+  await tick();
+  assert.deepEqual(app.controller.getClarificationQuestions(), []);
+  assert.equal(app.elements.get("#questions-outdated").hidden, true);
 });

@@ -53,19 +53,6 @@ export function createAnalysisController({
   timers = globalThis,
   timeoutOverrides = {},
   safeInputTokens = SAFE_MODEL_INPUT_TOKENS,
-  generateQuestionsImpl = async (requirements) => {
-    await Promise.resolve();
-    return requirements.map((item) => ({
-      requirement_id: item.id,
-      requirement_label: item.requirement,
-      source: item.source,
-      question: /budget/i.test(item.requirement)
-        ? "What is your expected project budget range?"
-        : /delivery area|location|region/i.test(item.requirement)
-          ? "Which locations should the delivery service cover?"
-          : `Could you share more detail about ${item.requirement}?`,
-    }));
-  },
   windowRef = globalThis.window,
   sessionStorageRef = globalThis.sessionStorage,
 }) {
@@ -121,10 +108,12 @@ export function createAnalysisController({
   let clarificationQuestions = [];
   let clarificationQuestionCounter = 0;
   let clarificationRequestToken = 0;
+  let clarificationController = null;
   let clarificationGenerating = false;
   let clarificationGenerated = false;
   let clarificationNoCandidates = false;
   let clarificationSnapshot = null;
+  let clarificationPendingFingerprint = null;
   let clarificationAreOutdated = false;
 
   function markEngineUnresponsive() {
@@ -220,6 +209,9 @@ export function createAnalysisController({
     clarificationNoCandidates = false;
     clarificationQuestions = [];
     clarificationSnapshot = null;
+    clarificationPendingFingerprint = null;
+    clarificationController?.abort();
+    clarificationController = null;
     clarificationAreOutdated = false;
     if (questionsError) { questionsError.textContent = ""; questionsError.hidden = true; }
     if (questionsList) questionsList.replaceChildren();
@@ -229,10 +221,13 @@ export function createAnalysisController({
   function markClarificationQuestionsOutdatedIfNeeded() {
     if (clarificationSnapshot && briefFingerprint(briefState) !== clarificationSnapshot) {
       clarificationAreOutdated = true;
-      if (clarificationGenerating) {
-        clarificationRequestToken += 1;
-        clarificationGenerating = false;
-      }
+    }
+    if (clarificationGenerating && clarificationPendingFingerprint !== briefFingerprint(briefState)) {
+      clarificationRequestToken += 1;
+      clarificationController?.abort();
+      clarificationController = null;
+      clarificationPendingFingerprint = null;
+      clarificationGenerating = false;
     }
     updateClarificationState();
   }
@@ -260,16 +255,14 @@ export function createAnalysisController({
       selectLabel.append(checkbox, selectText);
       const source = documentRef.createElement("span");
       source.className = "brief-source question-source";
-      source.textContent = question.edited && !question.manual
-        ? "Edited Draft"
-        : ({ ai: "AI", fallback: "Fallback", manual: "Manual" })[question.source] ?? "Manual";
+      source.textContent = ({ ai: "AI", fallback: "Fallback", manual: "Manual" })[question.source] ?? "Manual";
       top.append(selectLabel, source);
       card.append(top);
 
       const associated = documentRef.createElement("p");
       associated.className = "question-requirement";
-      associated.textContent = question.requirement_label
-        ? `Associated requirement: ${question.requirement_label}`
+      associated.textContent = question.requirement_labels?.length
+        ? `Associated requirements: ${question.requirement_labels.join("; ")}`
         : "No associated requirement";
       card.append(associated);
 
@@ -288,13 +281,13 @@ export function createAnalysisController({
           option.textContent = `${item.category}: ${item.requirement}`;
           requirementSelect.append(option);
         }
-        requirementSelect.value = question.requirement_id ?? "";
+        requirementSelect.value = question.requirement_ids?.[0] ?? "";
         requirementSelect.addEventListener("change", () => {
           const selected = briefState?.requirements.find((item) => item.id === requirementSelect.value);
-          question.requirement_id = selected?.id ?? null;
-          question.requirement_label = selected?.requirement ?? "";
-          associated.textContent = question.requirement_label
-            ? `Associated requirement: ${question.requirement_label}`
+          question.requirement_ids = selected ? [selected.id] : [];
+          question.requirement_labels = selected ? [selected.requirement] : [];
+          associated.textContent = question.requirement_labels.length
+            ? `Associated requirements: ${question.requirement_labels.join("; ")}`
             : "No associated requirement";
         });
         card.append(requirementSelect);
@@ -308,10 +301,9 @@ export function createAnalysisController({
       input.addEventListener("input", () => {
         question.question = input.value;
         question.edited = question.question !== question.original_question;
+        question.source = question.edited ? "manual" : question.original_source;
         source.dataset.draft = String(question.edited && !question.manual);
-        source.textContent = question.edited && !question.manual
-          ? "Edited Draft"
-          : ({ ai: "AI", fallback: "Fallback", manual: "Manual" })[question.source] ?? "Manual";
+        source.textContent = ({ ai: "AI", fallback: "Fallback", manual: "Manual" })[question.source] ?? "Manual";
       });
       card.append(input);
 
@@ -330,40 +322,217 @@ export function createAnalysisController({
     updateClarificationState();
   }
 
-  async function generateClarificationQuestions() {
-    if (!hasCurrentValidatedBrief() || clarificationGenerating) return;
-    const requestToken = ++clarificationRequestToken;
-    const fingerprint = briefFingerprint(briefState);
-    const requirements = copyBriefState(briefState.requirements.filter((item) => ["unclear", "missing"].includes(item.category)));
-    clarificationGenerating = true;
-    if (questionsError) { questionsError.textContent = ""; questionsError.hidden = true; }
-    updateClarificationState();
+  function isCurrentQuestionRequest(requestToken, fingerprint, task) {
+    return requestToken === clarificationRequestToken
+      && !task.controller.signal.aborted
+      && fingerprint === briefFingerprint(briefState)
+      && hasCurrentValidatedBrief();
+  }
+
+  function parseQuestionOutput(rawText, schema, unresolvedIds) {
+    let parsed;
     try {
-      const generated = await generateQuestionsImpl(requirements);
-      if (requestToken !== clarificationRequestToken || fingerprint !== briefFingerprint(briefState) || !hasCurrentValidatedBrief()) return;
-      if (!Array.isArray(generated)) throw new Error("Question generation returned an invalid result.");
-      clarificationQuestions = generated.map((item, index) => {
-        if (!item || typeof item.question !== "string") throw new Error("Question generation returned an invalid question.");
-        const requirement = requirements.find((entry) => entry.id === item.requirement_id);
+      parsed = JSON.parse(rawText);
+    } catch (failure) {
+      throw new MalformedOutputError(`Invalid question JSON: ${failure.message}`);
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)
+      || Object.keys(parsed).length !== 1 || !Object.hasOwn(parsed, "questions")) {
+      throw new MalformedOutputError("Expected exactly one questions array.");
+    }
+    validateSchemaValue(parsed, schema, "questions");
+    if (!Array.isArray(parsed.questions)) throw new MalformedOutputError("questions must be an array.");
+    for (const [index, item] of parsed.questions.entries()) {
+      if (!item || typeof item !== "object" || Array.isArray(item)
+        || Object.keys(item).sort().join(",") !== "question,requirement_ids") {
+        throw new MalformedOutputError(`questions[${index}] must contain only requirement_ids and question.`);
+      }
+      if (!Array.isArray(item.requirement_ids) || item.requirement_ids.length === 0
+        || item.requirement_ids.some((id) => typeof id !== "string" || !unresolvedIds.has(id))) {
+        throw new MalformedOutputError(`questions[${index}].requirement_ids must reference current unclear or missing requirements.`);
+      }
+      if (new Set(item.requirement_ids).size !== item.requirement_ids.length) {
+        throw new MalformedOutputError(`questions[${index}].requirement_ids contains duplicate IDs.`);
+      }
+      if (typeof item.question !== "string" || !item.question.trim() || item.question.length > 2_000) {
+        throw new MalformedOutputError(`questions[${index}].question must be non-blank text of at most 2,000 characters.`);
+      }
+    }
+    return parsed.questions;
+  }
+
+  function parseQuestionResponse(data, expectedMode, unresolvedIds) {
+    if (!data || typeof data !== "object" || Array.isArray(data)
+      || Object.keys(data).sort().join(",") !== "generation_mode,questions"
+      || data.generation_mode !== expectedMode || !Array.isArray(data.questions)) {
+      throw new MalformedOutputError("The server returned an invalid question response.");
+    }
+    const questions = data.questions.map((item, index) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)
+        || Object.keys(item).sort().join(",") !== "id,question,requirement_ids,source"
+        || typeof item.id !== "string"
+        || typeof item.question !== "string" || !item.question.trim()
+        || item.question.length > 2_000
+        || item.source !== expectedMode || !Array.isArray(item.requirement_ids)
+        || !item.requirement_ids.length || item.requirement_ids.some((id) => !unresolvedIds.has(id))
+        || new Set(item.requirement_ids).size !== item.requirement_ids.length) {
+        throw new MalformedOutputError(`The server returned an invalid question at index ${index}.`);
+      }
+      return item;
+    });
+    const coveredIds = new Set(questions.flatMap((item) => item.requirement_ids));
+    if (coveredIds.size !== unresolvedIds.size || [...unresolvedIds].some((id) => !coveredIds.has(id))) {
+      throw new MalformedOutputError("The server response does not cover every unresolved requirement.");
+    }
+    return questions;
+  }
+
+  async function requestFallbackQuestions(brief, task, unresolvedIds) {
+    const result = await fetchJson(
+      "/api/questions/fallback",
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(copyBriefState(brief)) },
+      task,
+      timeout.questionsFallback ?? timeout.fallback,
+      "Fallback question generation timed out.",
+    );
+    return parseQuestionResponse(result, "fallback", unresolvedIds);
+  }
+
+  async function requestAiQuestions(brief, unresolved, config, task, requestToken, fingerprint) {
+    if (config.model_id !== MODEL_ID) throw new Error("The configured question model does not match the loaded local model.");
+    if (engineUnresponsive) throw new Error("The local AI engine is unresponsive.");
+    const model = await getEngine(config.model_id, task);
+    if (!isCurrentQuestionRequest(requestToken, fingerprint, task)) return null;
+    if (!model) throw new Error("The local AI model is not available.");
+    const unresolvedIds = new Set(unresolved.map((item) => item.id));
+    const requirementsOnly = unresolved.map(({ id, category, requirement, reason }) => ({ id, category, requirement, reason }));
+    const baseMessages = [
+      { role: "system", content: config.system_prompt },
+      { role: "user", content: JSON.stringify({ requirements: requirementsOnly }) },
+    ];
+    let correction = null;
+    let previousRaw = "";
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (!isCurrentQuestionRequest(requestToken, fingerprint, task)) return null;
+      const messages = correction ? [
+        ...baseMessages,
+        { role: "assistant", content: previousRaw },
+        { role: "user", content: `Correct the question JSON. ${correction} Return only an object with exactly a questions array; each item contains only requirement_ids and question.` },
+      ] : baseMessages;
+      assertPromptBudget(messages);
+      let completion;
+      try {
+        completion = await runSharedGeneration(
+          model,
+          messages,
+          config.json_schema,
+          () => isCurrentQuestionRequest(requestToken, fingerprint, task),
+        );
+      } catch (failure) {
+        if (failure instanceof TimeoutError) markEngineUnresponsive();
+        throw failure;
+      }
+      if (!isCurrentQuestionRequest(requestToken, fingerprint, task)) return null;
+      previousRaw = completion?.choices?.[0]?.message?.content;
+      try {
+        if (completion?.choices?.[0]?.finish_reason === "length") {
+          throw new MalformedOutputError("The model output was truncated at the output token limit.");
+        }
+        if (typeof previousRaw !== "string") throw new MalformedOutputError("The model returned no question JSON text.");
+        const questions = parseQuestionOutput(previousRaw, config.json_schema, unresolvedIds);
+        const result = await fetchJson(
+          "/api/questions/validate",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ brief: copyBriefState(brief), questions }),
+          },
+          task,
+          timeout.questionsValidate ?? timeout.validation,
+          "Question validation timed out.",
+        );
+        return parseQuestionResponse(result, "ai", unresolvedIds);
+      } catch (failure) {
+        if (!isCurrentQuestionRequest(requestToken, fingerprint, task)) return null;
+        const retryable = failure instanceof MalformedOutputError
+          || (failure instanceof ApiError && [400, 422].includes(failure.status));
+        if (attempt === 0 && retryable) {
+          correction = failure.message;
+          continue;
+        }
+        throw failure;
+      }
+    }
+    throw new Error("Question generation failed validation.");
+  }
+
+  function commitGeneratedQuestions(results, brief, fingerprint) {
+    const requirementById = new Map(brief.requirements.map((item) => [item.id, item]));
+    const validIds = new Set(requirementById.keys());
+    const manualQuestions = clarificationQuestions.filter((item) => item.manual
+      && (item.requirement_ids ?? []).every((id) => validIds.has(id)));
+    clarificationQuestions = [
+      ...results.map((item) => {
+        const requirementIds = [...item.requirement_ids];
         return {
-          id: `generated-${requestToken}-${index + 1}`,
-          requirement_id: requirement?.id ?? null,
-          requirement_label: item.requirement_label ?? requirement?.requirement ?? "",
+          id: item.id,
+          requirement_ids: requirementIds,
+          requirement_labels: requirementIds.map((id) => requirementById.get(id)?.requirement).filter(Boolean),
           question: item.question,
           original_question: item.question,
-          source: ["ai", "fallback", "manual"].includes(item.source) ? item.source : (requirement?.source ?? "manual"),
+          original_source: item.source,
+          source: item.source,
           selected: true,
           edited: false,
           manual: false,
         };
-      });
-      clarificationSnapshot = fingerprint;
-      clarificationAreOutdated = false;
-      clarificationGenerated = true;
-      clarificationNoCandidates = requirements.length === 0;
-      renderClarificationQuestions();
+      }),
+      ...manualQuestions,
+    ];
+    clarificationSnapshot = fingerprint;
+    clarificationAreOutdated = false;
+    clarificationGenerated = true;
+    clarificationNoCandidates = !brief.requirements.some((item) => ["unclear", "missing"].includes(item.category));
+    renderClarificationQuestions();
+  }
+
+  async function generateClarificationQuestions() {
+    if (!hasCurrentValidatedBrief() || clarificationGenerating) return;
+    const requestToken = ++clarificationRequestToken;
+    const fingerprint = briefFingerprint(briefState);
+    const brief = copyBriefState(savedBriefState);
+    const unresolved = brief.requirements.filter((item) => ["unclear", "missing"].includes(item.category));
+    const task = { controller: new AbortController() };
+    task.isCurrent = () => isCurrentQuestionRequest(requestToken, fingerprint, task);
+    clarificationController = task.controller;
+    clarificationPendingFingerprint = fingerprint;
+    clarificationGenerating = true;
+    if (questionsError) { questionsError.textContent = ""; questionsError.hidden = true; }
+    updateClarificationState();
+    try {
+      if (!unresolved.length) {
+        if (task.isCurrent()) commitGeneratedQuestions([], brief, fingerprint);
+        return;
+      }
+      let results;
+      try {
+        const config = await fetchJson(
+          "/api/questions/config",
+          { method: "GET" },
+          task,
+          timeout.questionsConfig ?? timeout.config,
+          "Loading question configuration timed out.",
+        );
+        if (!task.isCurrent()) return;
+        results = await requestAiQuestions(brief, unresolved, config, task, requestToken, fingerprint);
+      } catch (aiFailure) {
+        if (!task.isCurrent()) return;
+        results = await requestFallbackQuestions(brief, task, new Set(unresolved.map((item) => item.id)));
+      }
+      if (!task.isCurrent() || !results) return;
+      commitGeneratedQuestions(results, brief, fingerprint);
     } catch (failure) {
-      if (requestToken !== clarificationRequestToken) return;
+      if (!task.isCurrent()) return;
       if (questionsError) {
         questionsError.textContent = `Could not generate questions: ${failure.message || "Please try again."}`;
         questionsError.hidden = false;
@@ -371,6 +540,8 @@ export function createAnalysisController({
     } finally {
       if (requestToken === clarificationRequestToken) {
         clarificationGenerating = false;
+        clarificationPendingFingerprint = null;
+        clarificationController = null;
         updateClarificationState();
       }
     }
@@ -381,10 +552,11 @@ export function createAnalysisController({
     clarificationQuestionCounter += 1;
     clarificationQuestions.push({
       id: `manual-question-${clarificationQuestionCounter}`,
-      requirement_id: null,
-      requirement_label: "",
+      requirement_ids: [],
+      requirement_labels: [],
       question: "",
       original_question: "",
+      original_source: "manual",
       source: "manual",
       selected: true,
       edited: false,
@@ -799,6 +971,7 @@ export function createAnalysisController({
   }
 
   async function getEngine(modelId, task) {
+    const taskIsCurrent = typeof task.isCurrent === "function" ? task.isCurrent : () => isCurrent(task);
     if (engine) return engine;
     while (engineInitialization) {
       const previous = engineInitialization;
@@ -808,7 +981,7 @@ export function createAnalysisController({
         if (failure instanceof TimeoutError) markEngineUnresponsive();
         throw failure;
       }
-      if (!isCurrent(task)) return null;
+      if (!taskIsCurrent()) return null;
       if (engine) return engine;
     }
 
@@ -821,20 +994,20 @@ export function createAnalysisController({
     engineInitialization = record;
     const initialization = Promise.resolve().then(async () => {
       const adapter = await getGpu()?.requestAdapter();
-      if (record.cancelled || !isCurrent(task)) throw new Error("Model initialization was cancelled.");
+      if (record.cancelled || !taskIsCurrent()) throw new Error("Model initialization was cancelled.");
       if (!adapter) throw new Error("WebGPU is unavailable in this browser or device.");
       const webllm = await loadWebLLM();
-      if (record.cancelled || !isCurrent(task)) throw new Error("Model initialization was cancelled.");
+      if (record.cancelled || !taskIsCurrent()) throw new Error("Model initialization was cancelled.");
       return webllm.CreateMLCEngine(modelId, {
         initProgressCallback: (progressInfo) => {
-          if (engineInitialization !== record || record.cancelled || !isCurrent(task)) return;
+          if (engineInitialization !== record || record.cancelled || !taskIsCurrent()) return;
           const progress = Number.isFinite(progressInfo?.progress) ? progressInfo.progress * 100 : null;
           setLoading(progressInfo?.text || "Downloading and loading the local AI model...", progress);
         },
       });
     });
     record.promise = initialization.then(async (initializedEngine) => {
-      if (engineInitialization !== record || record.cancelled || !isCurrent(task)) {
+      if (engineInitialization !== record || record.cancelled || !taskIsCurrent()) {
         await safelyUnload(initializedEngine);
         throw new Error("Model initialization was cancelled.");
       }
@@ -1000,16 +1173,19 @@ export function createAnalysisController({
     }
   }
 
-  async function waitForEngineIdle(task) {
-    const previous = activeGenerationPromise;
-    if (!previous) return;
-    try {
-      await withTimeout(previous.done, timeout.engineWait, "The local AI engine is still finishing an earlier request.");
-    } catch (failure) {
-      if (!isCurrent(task)) return;
-      if (failure instanceof TimeoutError) markEngineUnresponsive();
-      throw failure;
+  async function waitForEngineIdle(isCurrentRequest = () => true) {
+    while (activeGenerationPromise) {
+      const previous = activeGenerationPromise;
+      try {
+        await withTimeout(previous.done, timeout.engineWait, "The local AI engine is still finishing an earlier request.");
+      } catch (failure) {
+        if (!isCurrentRequest()) return false;
+        if (failure instanceof TimeoutError) markEngineUnresponsive();
+        throw failure;
+      }
+      if (!isCurrentRequest()) return false;
     }
+    return isCurrentRequest();
   }
 
   function startGeneration(model, messages, jsonSchema) {
@@ -1031,6 +1207,20 @@ export function createAnalysisController({
     return operation;
   }
 
+  async function runSharedGeneration(model, messages, jsonSchema, isCurrentRequest) {
+    while (await waitForEngineIdle(isCurrentRequest)) {
+      if (!isCurrentRequest()) return null;
+      if (activeGenerationPromise) continue;
+      return withTimeout(
+        startGeneration(model, messages, jsonSchema),
+        timeout.generation,
+        "Local AI generation timed out.",
+        () => safelyInterrupt(engine),
+      );
+    }
+    return null;
+  }
+
   async function generateAndValidate(requestText, config, model, task) {
     const baseMessages = [
       { role: "system", content: config.system_prompt },
@@ -1050,18 +1240,10 @@ export function createAnalysisController({
         : baseMessages;
 
       assertPromptBudget(messages);
-      await waitForEngineIdle(task);
-      if (!isCurrent(task)) return null;
-
       let completion;
       try {
         setLoading(attempt === 0 ? "Analysing the request with local AI..." : "Correcting the AI response...");
-        completion = await withTimeout(
-          startGeneration(model, messages, config.json_schema),
-          timeout.generation,
-          "Local AI generation timed out.",
-          () => safelyInterrupt(engine),
-        );
+        completion = await runSharedGeneration(model, messages, config.json_schema, () => isCurrent(task));
       } catch (failure) {
         if (failure instanceof TimeoutError) markEngineUnresponsive();
         throw failure;
