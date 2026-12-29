@@ -82,18 +82,21 @@ export class StaleAuthRequestError extends Error {
   constructor() { super("The authentication session changed while this request was pending."); this.name = "StaleAuthRequestError"; }
 }
 
-export function createAuthenticatedFetch(fetchImpl, authAdapter, onUnauthorized = () => {}, onServiceUnavailable = () => {}, getSessionContext = () => null) {
+export function createAuthenticatedFetch(fetchImpl, authAdapter, onUnauthorized = () => {}, onServiceUnavailable = () => {}, getSessionContext = null, requireSessionContext = false) {
   const activeControllers = new Set();
   const contextIsCurrent = (started) => {
-    if (!started) return true;
-    const current = getSessionContext();
+    if (!started) return !requireSessionContext;
+    const current = getSessionContext?.();
     const firebaseUser = authAdapter?.getCurrentUser?.();
     return current?.generation === started.generation
       && current?.uid === started.uid
       && (typeof authAdapter?.getCurrentUser !== "function" || firebaseUser?.uid === started.uid);
   };
   const authenticatedFetch = async (url, options = {}) => {
-    const started = getSessionContext();
+    const started = getSessionContext?.() ?? null;
+    if (requireSessionContext && (!started || !started.uid)) {
+      throw new AuthError(401, "UNAUTHORIZED", "A verified account session is required for this request.");
+    }
     const controller = new AbortController();
     const externalSignal = options.signal;
     const abortFromCaller = () => controller.abort();
@@ -106,8 +109,17 @@ export function createAuthenticatedFetch(fetchImpl, authAdapter, onUnauthorized 
       return fetchImpl(url, { ...options, headers, signal: controller.signal });
     };
     try {
-      const token = await authAdapter?.getIdToken?.();
+      let token;
+      try { token = await authAdapter?.getIdToken?.(); } catch (failure) {
+        if (!contextIsCurrent(started)) throw new StaleAuthRequestError();
+        throw new AuthError(0, "TOKEN_ACQUISITION_UNAVAILABLE", failure?.message || "Your sign-in token is temporarily unavailable. Please retry.");
+      }
       if (!contextIsCurrent(started)) throw new StaleAuthRequestError();
+      if (requireSessionContext && !token) {
+        const failure = new AuthError(401, "UNAUTHORIZED", "A valid sign-in token is required for this request.");
+        await onUnauthorized(failure, started);
+        throw failure;
+      }
       let response = await request(token);
       if (!contextIsCurrent(started)) throw new StaleAuthRequestError();
       if (response.status === 401) {
@@ -117,7 +129,7 @@ export function createAuthenticatedFetch(fetchImpl, authAdapter, onUnauthorized 
           let refreshedToken;
           try { refreshedToken = await authAdapter?.getIdToken?.(true); } catch (failure) {
             if (!contextIsCurrent(started)) throw new StaleAuthRequestError();
-            throw new AuthError(0, "TOKEN_REFRESH_UNAVAILABLE", failure?.message || "Token refresh is temporarily unavailable. Please retry.");
+            throw new AuthError(0, "TOKEN_ACQUISITION_UNAVAILABLE", failure?.message || "Your sign-in token is temporarily unavailable. Please retry.");
           }
           if (!contextIsCurrent(started)) throw new StaleAuthRequestError();
           if (!refreshedToken) {
@@ -157,7 +169,7 @@ export function createAuthenticatedFetch(fetchImpl, authAdapter, onUnauthorized 
   return authenticatedFetch;
 }
 
-export function createAuthController({ documentRef, authAdapter, authenticatedFetch, storage, matchMedia = globalThis.matchMedia, onSessionChange = () => {}, onSessionVerified = () => {} }) {
+export function createAuthController({ documentRef, authAdapter, authenticatedFetch, storage, matchMedia = globalThis.matchMedia, onSessionChange = () => {}, onSessionCandidate = () => {}, onSessionVerified = () => {} }) {
   if (!storage) {
     try { storage = globalThis.localStorage; } catch {}
   }
@@ -326,9 +338,11 @@ export function createAuthController({ documentRef, authAdapter, authenticatedFe
       emailLabel.hidden = true;
       logoutButton.hidden = true;
       retryButton.hidden = true;
+      onSessionCandidate(null);
       return;
     }
     if (!candidateUser) return;
+    onSessionCandidate(candidateUser);
     if (!authenticatedFetch) return applyVerifiedUser(candidateUser);
     const candidate = candidateUser;
     const uid = candidate.uid;
@@ -380,6 +394,8 @@ export function createAuthController({ documentRef, authAdapter, authenticatedFe
       ? await authAdapter.waitForInitialAuthState()
       : await authAdapter.restoreSession();
     unsubscribe = authAdapter.onAuthStateChanged?.((nextUser) => {
+      const firebaseUser = authAdapter.getCurrentUser?.();
+      if (typeof authAdapter.getCurrentUser === "function" && (firebaseUser?.uid ?? null) !== (nextUser?.uid ?? null)) return;
       if ((nextUser?.uid ?? null) !== (candidateUser?.uid ?? user?.uid ?? null)) void verifyAndApply(nextUser);
     });
     await verifyAndApply(initialUser);

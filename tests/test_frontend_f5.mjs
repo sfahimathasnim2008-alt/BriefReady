@@ -9,7 +9,7 @@ import {
   initializeFirebaseAuthAdapter,
   StaleAuthRequestError,
 } from "../frontend/auth.js";
-import { createAnalysisController } from "../frontend/app.js";
+import { bootstrapApplication, createAnalysisController, createApplicationAuthenticatedFetch } from "../frontend/app.js";
 
 class Element {
   constructor(tagName = "div") {
@@ -117,6 +117,27 @@ function createAnalysisHarness({ sessionStorageRef = null, getSessionContext = n
     }),
   });
   return { controller, elements };
+}
+
+function createProductionDocument() {
+  const elements = new Map([...new Set([...ids, ...appSelectors])].map((selector) => [selector, new Element()]));
+  const passwordToggles = ["login-password", "register-password", "register-confirm-password"].map((id) => {
+    const button = new Element("button");
+    button.dataset.passwordToggle = id;
+    return button;
+  });
+  const documentRef = {
+    body: new Element("body"),
+    activeElement: null,
+    documentElement: { dataset: {} },
+    querySelector: (selector) => elements.get(selector) ?? null,
+    querySelectorAll: () => passwordToggles,
+    createElement: (tagName) => { const node = new Element(tagName); node.ownerDocument = documentRef; return node; },
+  };
+  documentRef.activeElement = documentRef.body;
+  for (const element of elements.values()) element.ownerDocument = documentRef;
+  elements.get("#request-form").querySelector = () => new Element("button");
+  return { documentRef, elements };
 }
 
 test("registration validates fields and completes account creation", async () => {
@@ -318,13 +339,68 @@ test("account switching during token refresh discards the request before retry",
 });
 
 test("stale 401 responses cannot sign out a newer account", async () => {
-  let context = { generation: 8, uid: "account-a" };
+  let currentUser = { uid: "account-a", email: "a@example.com" };
   let finishRequest;
   let signouts = 0;
-  const authFetch = createAuthenticatedFetch(() => new Promise((resolve) => { finishRequest = () => resolve(httpResponse(401, { error: "Authentication required.", code: "UNAUTHORIZED" })); }), adapter({ getIdToken: async () => "account-a-token" }), async () => { signouts += 1; }, () => {}, () => context);
-  const pending = authFetch("/api/questions/config");
+  const authAdapter = adapter({ waitForInitialAuthState: async () => currentUser, getCurrentUser: () => currentUser, logout: async () => { signouts += 1; }, getIdToken: async () => "account-a-token" });
+  const { documentRef } = createProductionDocument();
+  const runtime = bootstrapApplication({ documentRef, authAdapter, fetchImpl: (url) => url === "/api/auth/me"
+    ? Promise.resolve(httpResponse(200, { uid: currentUser.uid, email: currentUser.email }))
+    : new Promise((resolve) => { finishRequest = () => resolve(httpResponse(401, { error: "Authentication required.", code: "UNAUTHORIZED" })); }) });
+  await runtime.authController.ready;
+  const pending = runtime.authenticatedFetch("/api/questions/config");
   while (!finishRequest) await new Promise((resolve) => setTimeout(resolve, 0));
-  context = { generation: 9, uid: "account-b" };
+  currentUser = { uid: "account-b", email: "b@example.com" };
+  finishRequest();
+  await assert.rejects(pending, StaleAuthRequestError);
+  assert.equal(signouts, 0);
+});
+
+test("production application bootstrap fails closed and will not replay account A with account B token", async () => {
+  let currentUser = { uid: "account-a" };
+  let finishRefresh;
+  let requests = 0;
+  let signouts = 0;
+  const authAdapter = adapter({
+    waitForInitialAuthState: async () => currentUser,
+    getCurrentUser: () => currentUser,
+    logout: async () => { signouts += 1; },
+    getIdToken: (force = false) => force
+      ? new Promise((resolve) => { finishRefresh = () => resolve("account-b-token"); })
+      : Promise.resolve("account-a-token"),
+  });
+  const { documentRef } = createProductionDocument();
+  const runtime = bootstrapApplication({ documentRef, authAdapter, fetchImpl: async (url, options) => {
+    if (url === "/api/auth/me") return httpResponse(200, { uid: currentUser.uid, email: `${currentUser.uid}@example.com` });
+    requests += 1;
+    assert.equal(options.headers.get("Authorization"), "Bearer account-a-token");
+    return httpResponse(401, { error: "Session expired.", code: "TOKEN_EXPIRED" });
+  } });
+  await runtime.authController.ready;
+  const pending = runtime.authenticatedFetch("/api/brief/validate", { method: "POST" });
+  while (!finishRefresh) await new Promise((resolve) => setTimeout(resolve, 0));
+  currentUser = { uid: "account-b" };
+  finishRefresh();
+  await assert.rejects(pending, StaleAuthRequestError);
+  assert.equal(requests, 1);
+  assert.equal(signouts, 0);
+  const emptyRuntime = bootstrapApplication({ documentRef: createProductionDocument().documentRef, authAdapter: adapter(), fetchImpl: async () => httpResponse(200, {}) });
+  await assert.rejects(emptyRuntime.authenticatedFetch("/api/auth/me"), (failure) => failure instanceof AuthError && failure.code === "UNAUTHORIZED");
+});
+
+test("production application bootstrap ignores a late 401 after switching accounts", async () => {
+  let currentUser = { uid: "account-a" };
+  let finishRequest;
+  let signouts = 0;
+  const authAdapter = adapter({ waitForInitialAuthState: async () => currentUser, getCurrentUser: () => currentUser, logout: async () => { signouts += 1; }, getIdToken: async () => "account-a-token" });
+  const { documentRef } = createProductionDocument();
+  const runtime = bootstrapApplication({ documentRef, authAdapter, fetchImpl: (url) => url === "/api/auth/me"
+    ? Promise.resolve(httpResponse(200, { uid: currentUser.uid, email: "a@example.com" }))
+    : new Promise((resolve) => { finishRequest = () => resolve(httpResponse(401, { error: "Authentication required.", code: "UNAUTHORIZED" })); }) });
+  await runtime.authController.ready;
+  const pending = runtime.authenticatedFetch("/api/questions/config");
+  while (!finishRequest) await new Promise((resolve) => setTimeout(resolve, 0));
+  currentUser = { uid: "account-b" };
   finishRequest();
   await assert.rejects(pending, StaleAuthRequestError);
   assert.equal(signouts, 0);
@@ -340,7 +416,7 @@ test("temporary token refresh network failures preserve the session", async () =
     if (force) throw new Error("network offline");
     return "old-token";
   } }), async () => { signouts += 1; });
-  await assert.rejects(authFetch("/api/analysis-config"), (failure) => failure instanceof AuthError && failure.code === "TOKEN_REFRESH_UNAVAILABLE");
+  await assert.rejects(authFetch("/api/analysis-config"), (failure) => failure instanceof AuthError && failure.code === "TOKEN_ACQUISITION_UNAVAILABLE");
   assert.equal(requests, 1);
   assert.equal(signouts, 0);
 });
@@ -484,6 +560,29 @@ test("identity verification waits for the first Firebase state and discards dela
   assert.equal(controller.getUser().email, accountB.email);
 });
 
+test("stale Firebase auth observer callbacks cannot replace the current uid", async () => {
+  const dom = createDom();
+  const currentUser = { uid: "account-b", email: "b@example.com" };
+  let observer;
+  const authAdapter = adapter({
+    getCurrentUser: () => currentUser,
+    waitForInitialAuthState: async () => currentUser,
+    onAuthStateChanged: (callback) => { observer = callback; return () => {}; },
+  });
+  const controller = createAuthController({
+    documentRef: dom.documentRef,
+    authAdapter,
+    authenticatedFetch: async () => httpResponse(200, { uid: currentUser.uid, email: currentUser.email }),
+    storage: dom.storage,
+    matchMedia: dom.matchMedia,
+  });
+  await controller.ready;
+  observer({ uid: "account-a", email: "a@example.com" });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(controller.getSessionContext().uid, "account-b");
+  assert.equal(controller.getUser().email, "b@example.com");
+});
+
 test("Restart AI drafts restore only for the backend-verified matching uid", () => {
   const values = new Map();
   const storage = { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => values.set(key, value), removeItem: (key) => values.delete(key) };
@@ -501,6 +600,68 @@ test("Restart AI drafts restore only for the backend-verified matching uid", () 
   session = { generation: 3, uid: "user-b", verified: true };
   const otherAccount = createAnalysisHarness({ sessionStorageRef: storage, getSessionContext: () => session });
   assert.equal(otherAccount.controller.restoreRestartDraft("user-b"), false);
+  assert.equal(values.has("briefready_pending_request"), false);
+});
+
+function restartStorage(requestText, uid) {
+  const values = new Map([["briefready_pending_request", JSON.stringify({ uid, request_text: requestText })]]);
+  return { values, storage: { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => values.set(key, value), removeItem: (key) => values.delete(key) } };
+}
+
+test("signed-out Firebase startup immediately discards a stored Restart AI draft", async () => {
+  const { values, storage } = restartStorage("private A request", "user-a");
+  const app = createAnalysisHarness({ sessionStorageRef: storage, getSessionContext: () => authController?.getSessionContext() });
+  let authController;
+  authController = createAuthController({
+    documentRef: createDom().documentRef,
+    authAdapter: adapter({ waitForInitialAuthState: async () => null }),
+    onSessionCandidate: (user) => app.controller.discardRestartDraftUnlessUid(user?.uid ?? null),
+  });
+  await authController.ready;
+  assert.equal(values.has("briefready_pending_request"), false);
+});
+
+test("mismatched Restart AI uid is removed before backend verification completes", async () => {
+  const { values, storage } = restartStorage("private A request", "user-a");
+  let authController;
+  const app = createAnalysisHarness({ sessionStorageRef: storage, getSessionContext: () => authController?.getSessionContext() });
+  let finishIdentity;
+  authController = createAuthController({
+    documentRef: createDom().documentRef,
+    authAdapter: adapter({ waitForInitialAuthState: async () => ({ uid: "user-b", email: "b@example.com" }) }),
+    authenticatedFetch: () => new Promise((resolve) => { finishIdentity = () => resolve(httpResponse(503, { error: "down", code: "AUTH_UNAVAILABLE" })); }),
+    onSessionCandidate: (user) => app.controller.discardRestartDraftUnlessUid(user?.uid ?? null),
+  });
+  while (!finishIdentity) await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(values.has("briefready_pending_request"), false);
+  finishIdentity();
+  await authController.ready;
+  assert.equal(app.elements.get("#message").value, "");
+});
+
+test("matching Restart AI draft survives temporary verification failure and restores only after verification", async () => {
+  const { values, storage } = restartStorage("private A request", "user-a");
+  let authController;
+  const app = createAnalysisHarness({ sessionStorageRef: storage, getSessionContext: () => authController?.getSessionContext() });
+  let attempts = 0;
+  const dom = createDom();
+  authController = createAuthController({
+    documentRef: dom.documentRef,
+    authAdapter: adapter({ waitForInitialAuthState: async () => ({ uid: "user-a", email: "a@example.com" }) }),
+    authenticatedFetch: async () => {
+      attempts += 1;
+      if (attempts === 1) throw new AuthError(503, "AUTH_UNAVAILABLE", "temporary outage");
+      return httpResponse(200, { uid: "user-a", email: "a@example.com" });
+    },
+    onSessionCandidate: (user) => app.controller.discardRestartDraftUnlessUid(user?.uid ?? null),
+    onSessionVerified: (user) => app.controller.restoreRestartDraft(user.uid),
+  });
+  await authController.ready;
+  assert.equal(values.has("briefready_pending_request"), true);
+  assert.equal(app.elements.get("#message").value, "");
+  dom.elements.get("#auth-retry-button").dispatch("click");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(app.elements.get("#message").value, "private A request");
   assert.equal(values.has("briefready_pending_request"), false);
 });
 
@@ -569,4 +730,98 @@ test("authentication failures in F2 and F4 do not trigger fallback API traffic",
   for (let attempt = 0; attempt < 3; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(f4Calls.filter((url) => url === "/api/questions/fallback").length, 0);
   assert.match(f4.elements.get("#questions-error").textContent, /Authentication service unavailable/);
+});
+
+test("initial SDK token failures are typed and stop F2/F4 fallback traffic without logout", async () => {
+  let signouts = 0;
+  const session = { generation: 30, uid: "signed-in", verified: true };
+  const authController = { getSessionContext: () => session, expireSession: () => { signouts += 1; } };
+  const failingAdapter = adapter({ getIdToken: async () => { throw new Error("token endpoint offline"); } });
+  const f2Calls = [];
+  const f2 = createAnalysisHarness({ fetchImpl: createApplicationAuthenticatedFetch(async (url) => {
+    f2Calls.push(url);
+    return httpResponse(200, {});
+  }, failingAdapter, () => authController) });
+  await f2.controller.submit("F2 request");
+  assert.deepEqual(f2Calls, []);
+  assert.match(f2.elements.get("#error").textContent, /token endpoint offline/);
+  assert.equal(signouts, 0);
+
+  const f4Calls = [];
+  const f4 = createAnalysisHarness({ fetchImpl: createApplicationAuthenticatedFetch(async (url, options = {}) => {
+    f4Calls.push(url);
+    if (url === "/api/brief/create") {
+      const body = JSON.parse(options.body);
+      const requirements = ["confirmed", "unclear", "missing"].flatMap((category) => body[category].map((item, index) => ({
+        id: `${category}-${index}`, requirement: item.requirement, category, source: body.analysis_mode,
+        original_requirement_id: `${category}-${index}`, evidence: item.evidence ?? null, reason: item.reason ?? null,
+      })));
+      return { ok: true, status: 200, json: async () => ({ project_title: body.project_type, original_analysis: body, requirements }) };
+    }
+    if (url === "/api/brief/validate") return { ok: true, status: 200, json: async () => JSON.parse(options.body) };
+    return httpResponse(200, {});
+  }, failingAdapter, () => authController) });
+  f4.controller.renderAnalysis(sampleAnalysis);
+  for (let attempt = 0; attempt < 4; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+  f4.elements.get("#save-brief-button").dispatch("click");
+  for (let attempt = 0; attempt < 3; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+  f4.elements.get("#generate-questions-button").dispatch("click");
+  for (let attempt = 0; attempt < 3; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(f4Calls.filter((url) => url === "/api/questions/fallback").length, 0);
+  assert.equal(f4Calls.length, 0);
+  assert.equal(signouts, 0);
+});
+
+test("forced SDK token refresh failures stop F2/F4 fallback traffic without logout", async () => {
+  let signouts = 0;
+  const createRuntime = (fetchImpl) => {
+    const authAdapter = adapter({
+      waitForInitialAuthState: async () => ({ uid: "refresh-user", email: "refresh@example.com" }),
+      getCurrentUser: () => ({ uid: "refresh-user", email: "refresh@example.com" }),
+      getIdToken: async (force = false) => {
+        if (force) throw new Error("refresh token endpoint offline");
+        return "valid-token";
+      },
+      logout: async () => { signouts += 1; },
+    });
+    const { documentRef } = createProductionDocument();
+    return { ...bootstrapApplication({ documentRef, authAdapter, fetchImpl }), documentRef };
+  };
+
+  const f2Calls = [];
+  const f2 = createRuntime(async (url) => {
+    if (url === "/api/auth/me") return httpResponse(200, { uid: "refresh-user", email: "refresh@example.com" });
+    f2Calls.push(url);
+    return httpResponse(401, { error: "Session expired.", code: "TOKEN_EXPIRED" });
+  });
+  await f2.authController.ready;
+  await f2.analysisController.submit("F2 refresh failure request");
+  assert.deepEqual(f2Calls, ["/api/analysis-config"]);
+
+  const f4Calls = [];
+  const f4 = createRuntime(async (url, options = {}) => {
+    if (url === "/api/auth/me") return httpResponse(200, { uid: "refresh-user", email: "refresh@example.com" });
+    f4Calls.push(url);
+    if (url === "/api/brief/create") {
+      const body = JSON.parse(options.body);
+      const requirements = ["confirmed", "unclear", "missing"].flatMap((category) => body[category].map((item, index) => ({
+        id: `${category}-${index}`, requirement: item.requirement, category, source: body.analysis_mode,
+        original_requirement_id: `${category}-${index}`, evidence: item.evidence ?? null, reason: item.reason ?? null,
+      })));
+      return { ok: true, status: 200, json: async () => ({ project_title: body.project_type, original_analysis: body, requirements }) };
+    }
+    if (url === "/api/brief/validate") return { ok: true, status: 200, json: async () => JSON.parse(options.body) };
+    if (url === "/api/questions/config") return httpResponse(401, { error: "Session expired.", code: "TOKEN_EXPIRED" });
+    return httpResponse(200, {});
+  });
+  await f4.authController.ready;
+  f4.analysisController.renderAnalysis(sampleAnalysis);
+  for (let attempt = 0; attempt < 4; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+  f4.documentRef.querySelector("#save-brief-button").dispatch("click");
+  for (let attempt = 0; attempt < 3; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+  f4.documentRef.querySelector("#generate-questions-button").dispatch("click");
+  for (let attempt = 0; attempt < 3; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(f4Calls.filter((url) => url === "/api/questions/fallback").length, 0);
+  assert.equal(f4Calls.filter((url) => url === "/api/questions/config").length, 1);
+  assert.equal(signouts, 0);
 });

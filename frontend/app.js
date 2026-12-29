@@ -17,6 +17,39 @@ const DEFAULT_TIMEOUTS = {
   cleanup: 250,
 };
 
+export function createApplicationAuthenticatedFetch(fetchImpl, authAdapter, getAuthController) {
+  return createAuthenticatedFetch(
+    fetchImpl,
+    authAdapter,
+    (failure, context) => getAuthController?.()?.expireSession(failure, context),
+    () => getAuthController?.()?.showServiceError(),
+    () => getAuthController?.()?.getSessionContext(),
+    true,
+  );
+}
+
+export function bootstrapApplication({ documentRef, fetchImpl, authAdapter }) {
+  let analysisController = null;
+  let authController = null;
+  const authenticatedFetch = createApplicationAuthenticatedFetch(fetchImpl, authAdapter, () => authController);
+  analysisController = createAnalysisController({
+    documentRef,
+    fetchImpl: authenticatedFetch,
+    getSessionContext: () => authController?.getSessionContext(),
+  });
+  authController = createAuthController({
+    documentRef,
+    authAdapter,
+    authenticatedFetch,
+    onSessionChange: (previous, next) => {
+      if (previous?.uid && previous.uid !== next?.uid) analysisController?.clear();
+    },
+    onSessionCandidate: (user) => { analysisController?.discardRestartDraftUnlessUid(user?.uid ?? null); },
+    onSessionVerified: (user) => { analysisController?.restoreRestartDraft(user.uid); },
+  });
+  return { authenticatedFetch, analysisController, authController };
+}
+
 class TimeoutError extends Error {}
 class MalformedOutputError extends Error {}
 class ValidationRejectionError extends Error {}
@@ -151,6 +184,18 @@ export function createAnalysisController({
       updateCount();
       return true;
     } catch { return false; }
+  }
+
+  function discardRestartDraftUnlessUid(uid) {
+    if (!sessionStorageRef) return false;
+    const saved = sessionStorageRef.getItem(pendingRequestKey);
+    if (!saved) return false;
+    try {
+      const draft = JSON.parse(saved);
+      if (uid && draft?.uid === uid && typeof draft.request_text === "string") return true;
+    } catch {}
+    sessionStorageRef.removeItem(pendingRequestKey);
+    return false;
   }
 
   function updateCount() {
@@ -1507,6 +1552,7 @@ export function createAnalysisController({
     submit,
     renderAnalysis,
     restoreRestartDraft,
+    discardRestartDraftUnlessUid,
     getBriefState: () => copyBriefState(briefState),
     getClarificationQuestions: () => copyBriefState(clarificationQuestions),
     getEngineState: () => ({ engine, engineInitialization, activeGenerationPromise }),
@@ -1521,27 +1567,6 @@ if (typeof document !== "undefined") {
     } catch (failure) {
       authAdapter = createUnconfiguredAuthAdapter(failure?.message || "Firebase Auth could not load. Check the network and try again.");
     }
-    let analysisController = null;
-    let authController = null;
-    const authenticatedFetch = createAuthenticatedFetch(
-      (...args) => fetch(...args),
-      authAdapter,
-      (failure, context) => authController?.expireSession(failure, context),
-      () => authController?.showServiceError(),
-    );
-    analysisController = createAnalysisController({
-      documentRef: document,
-      fetchImpl: authenticatedFetch,
-      getSessionContext: () => authController?.getSessionContext(),
-    });
-    authController = createAuthController({
-      documentRef: document,
-      authAdapter,
-      authenticatedFetch,
-      onSessionChange: (previous, next) => {
-        if (previous?.uid && previous.uid !== next?.uid) analysisController?.clear();
-      },
-      onSessionVerified: (user) => { analysisController?.restoreRestartDraft(user.uid); },
-    });
+    bootstrapApplication({ documentRef: document, fetchImpl: (...args) => fetch(...args), authAdapter });
   })();
 }
