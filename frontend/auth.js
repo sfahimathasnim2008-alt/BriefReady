@@ -267,6 +267,7 @@ export function createAuthController({ documentRef, authAdapter, authenticatedFe
   const getSessionContext = () => ({
     generation: sessionGeneration,
     uid: candidateUser?.uid ?? user?.uid ?? null,
+    user: candidateUser ?? null,
     verified: Boolean(user && candidateUser?.uid === user.uid),
   });
   const hasCurrentUserGetter = typeof authAdapter.getCurrentUser === "function";

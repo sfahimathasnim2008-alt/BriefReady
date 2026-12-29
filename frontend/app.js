@@ -28,6 +28,345 @@ export function createApplicationAuthenticatedFetch(fetchImpl, authAdapter, getA
   );
 }
 
+function cloneProjectValue(value) {
+  return value == null ? value : JSON.parse(JSON.stringify(value));
+}
+
+export function createInMemoryProjectsRepository() {
+  const scopes = new Map();
+  let activeSession = null;
+  let nextProjectId = 0;
+  const scopeKey = (session) => `${session.uid}:${session.sessionGeneration}`;
+  const isActive = (session) => Boolean(activeSession
+    && activeSession.user === session?.user
+    && activeSession.uid === session?.uid
+    && activeSession.sessionGeneration === session?.sessionGeneration
+    && activeSession.isCurrent());
+  const ensureActive = (session) => {
+    if (!isActive(session)) throw new Error("This saved project action belongs to an inactive session.");
+  };
+  const getScope = (session) => {
+    ensureActive(session);
+    const key = scopeKey(session);
+    if (!scopes.has(key)) scopes.set(key, []);
+    return scopes.get(key);
+  };
+  return {
+    activateSession(session, isCurrent = () => true) { activeSession = { ...session, isCurrent }; },
+    clearSession(session) {
+      if (!session?.uid || !Number.isInteger(session.sessionGeneration)) return;
+      scopes.delete(scopeKey(session));
+      if (isActive(session)) activeSession = null;
+    },
+    async list(session) {
+      await Promise.resolve();
+      return cloneProjectValue(getScope(session));
+    },
+    async get(session, id) {
+      await Promise.resolve();
+      return cloneProjectValue(getScope(session).find((project) => project.id === id) ?? null);
+    },
+    async save(session, input) {
+      await Promise.resolve();
+      const projects = getScope(session);
+      const existingIndex = input.id ? projects.findIndex((project) => project.id === input.id) : -1;
+      const existing = existingIndex >= 0 ? projects[existingIndex] : null;
+      const previousUpdated = existing ? Date.parse(existing.updated_at) : 0;
+      const now = new Date(Math.max(Date.now(), Number.isNaN(previousUpdated) ? 0 : previousUpdated + 1)).toISOString();
+      const project = {
+        id: existing?.id ?? `project-${Date.now()}-${++nextProjectId}`,
+        title: String(input.title || "Untitled project"),
+        created_at: existing?.created_at ?? now,
+        updated_at: now,
+        state: cloneProjectValue(input.state),
+      };
+      if (existingIndex >= 0) projects.splice(existingIndex, 1, project);
+      else projects.unshift(project);
+      return cloneProjectValue(project);
+    },
+    async delete(session, id) {
+      await Promise.resolve();
+      const projects = getScope(session);
+      const index = projects.findIndex((project) => project.id === id);
+      if (index < 0) return false;
+      projects.splice(index, 1);
+      return true;
+    },
+  };
+}
+
+export function createSavedProjectsController({ documentRef, repository, analysisController, authAdapter, getAuthController }) {
+  const panel = documentRef.querySelector("#saved-projects");
+  const list = documentRef.querySelector("#saved-project-list");
+  const status = documentRef.querySelector("#saved-projects-status");
+  const empty = documentRef.querySelector("#saved-projects-empty");
+  const loadIndicator = documentRef.querySelector("#saved-projects-loading");
+  const saveButton = documentRef.querySelector("#save-project-button");
+  const newButton = documentRef.querySelector("#new-project-button");
+  const dialog = documentRef.querySelector("#project-dialog");
+  const dialogHeading = documentRef.querySelector("#project-dialog-heading");
+  const dialogMessage = documentRef.querySelector("#project-dialog-message");
+  const dialogInput = documentRef.querySelector("#project-dialog-title");
+  const dialogInputLabel = documentRef.querySelector("#project-dialog-title-label");
+  const dialogError = documentRef.querySelector("#project-dialog-error");
+  const confirmButton = documentRef.querySelector("#project-dialog-confirm");
+  const cancelButton = documentRef.querySelector("#project-dialog-cancel");
+  let projects = [];
+  let activeProjectId = null;
+  let activeProjectTitle = "";
+  let activeSession = null;
+  let modalState = null;
+  let modalReturnFocus = null;
+  let loadingToken = 0;
+  let actionToken = 0;
+
+  function sessionSnapshot() {
+    const context = getAuthController()?.getSessionContext?.();
+    let firebaseUser = null;
+    try { firebaseUser = authAdapter?.getCurrentUser?.() ?? null; } catch {}
+    if (!context?.verified || !context.uid || !context.user || context.user !== firebaseUser || context.user.uid !== context.uid) return null;
+    return { user: context.user, uid: context.uid, sessionGeneration: context.generation };
+  }
+
+  function snapshotIsCurrent(snapshot) {
+    if (!snapshot) return false;
+    const current = sessionSnapshot();
+    return Boolean(current
+      && current.user === snapshot.user
+      && current.uid === snapshot.uid
+      && current.sessionGeneration === snapshot.sessionGeneration);
+  }
+
+  function showStatus(message, kind = "") {
+    status.textContent = message;
+    status.dataset.state = kind;
+    status.hidden = !message;
+  }
+
+  function closeDialog(restoreFocus = true) {
+    if (dialog.open && typeof dialog.close === "function") dialog.close();
+    dialog.open = false;
+    dialog.hidden = true;
+    modalState = null;
+    if (dialogError) { dialogError.textContent = ""; dialogError.hidden = true; }
+    if (restoreFocus && modalReturnFocus?.focus) modalReturnFocus.focus();
+    modalReturnFocus = null;
+  }
+
+  function clearPrivateState(snapshot = activeSession) {
+    loadingToken += 1;
+    actionToken += 1;
+    if (snapshot) repository.clearSession(snapshot);
+    projects = [];
+    activeProjectId = null;
+    activeProjectTitle = "";
+    activeSession = null;
+    saveButton.disabled = false;
+    confirmButton.disabled = false;
+    list.replaceChildren();
+    empty.hidden = false;
+    if (loadIndicator) { loadIndicator.hidden = true; loadIndicator.textContent = ""; }
+    showStatus("");
+    closeDialog(false);
+  }
+
+  function formatDate(value) {
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? "Date unavailable" : date.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+  }
+
+  function renderProjects() {
+    list.replaceChildren();
+    empty.hidden = projects.length > 0;
+    for (const project of projects) {
+      const item = documentRef.createElement("li");
+      item.className = "saved-project-card";
+      item.dataset.projectId = project.id;
+      const details = documentRef.createElement("div");
+      details.className = "saved-project-details";
+      const title = documentRef.createElement("h3");
+      title.textContent = project.title;
+      const dates = documentRef.createElement("p");
+      dates.className = "saved-project-dates";
+      dates.textContent = `Created ${formatDate(project.created_at)} · Updated ${formatDate(project.updated_at)}`;
+      details.append(title, dates);
+      const actions = documentRef.createElement("div");
+      actions.className = "saved-project-actions";
+      for (const [action, label] of [["open", "Open"], ["edit", "Edit"], ["delete", "Delete"]]) {
+        const button = documentRef.createElement("button");
+        button.type = "button";
+        button.textContent = label;
+        button.dataset.projectAction = action;
+        button.dataset.projectId = project.id;
+        button.addEventListener("click", () => {
+          if (action === "open") void openProject(project.id);
+          else if (action === "edit") openEditDialog(project);
+          else openDeleteDialog(project);
+        });
+        actions.append(button);
+      }
+      item.append(details, actions);
+      list.append(item);
+    }
+  }
+
+  async function loadProjects(snapshot = sessionSnapshot()) {
+    if (!snapshot || !snapshotIsCurrent(snapshot)) return;
+    const token = ++loadingToken;
+    activeSession = snapshot;
+    if (loadIndicator) { loadIndicator.textContent = "Loading saved projects…"; loadIndicator.hidden = false; }
+    showStatus("");
+    try {
+      const loaded = await repository.list(snapshot);
+      if (token !== loadingToken || !snapshotIsCurrent(snapshot)) return;
+      projects = Array.isArray(loaded) ? loaded : [];
+      renderProjects();
+      showStatus(projects.length ? `${projects.length} saved project${projects.length === 1 ? "" : "s"}.` : "No saved projects yet.", "success");
+    } catch (failure) {
+      if (token !== loadingToken || !snapshotIsCurrent(snapshot)) return;
+      projects = [];
+      renderProjects();
+      showStatus(`Could not load saved projects: ${failure?.message || "Please retry."}`, "error");
+    } finally {
+      if (token === loadingToken && snapshotIsCurrent(snapshot) && loadIndicator) loadIndicator.hidden = true;
+    }
+  }
+
+  async function saveProject() {
+    const snapshot = sessionSnapshot();
+    if (!snapshot) { showStatus("Verify your session before saving projects.", "error"); return; }
+    const state = analysisController.getProjectState();
+    if (!state.request_text.trim() && !state.analysis) { showStatus("Enter a client request before saving a project.", "error"); return; }
+    const token = ++actionToken;
+    saveButton.disabled = true;
+    showStatus("Saving project…");
+    const title = state.brief?.project_title?.trim() || state.analysis?.project_type?.trim() || activeProjectTitle || "Untitled project";
+    try {
+      const saved = await repository.save(snapshot, { id: activeProjectId, title, state });
+      if (token !== actionToken || !snapshotIsCurrent(snapshot)) return;
+      activeProjectId = saved.id;
+      activeProjectTitle = saved.title;
+      projects = [saved, ...projects.filter((project) => project.id !== saved.id)];
+      renderProjects();
+      showStatus(`Saved “${saved.title}”.`, "success");
+    } catch (failure) {
+      if (token === actionToken && snapshotIsCurrent(snapshot)) showStatus(`Could not save project: ${failure?.message || "Please retry."}`, "error");
+    } finally {
+      if (token === actionToken && snapshotIsCurrent(snapshot)) saveButton.disabled = false;
+    }
+  }
+
+  async function openProject(id) {
+    const snapshot = sessionSnapshot();
+    if (!snapshot) { showStatus("Verify your session before opening projects.", "error"); return; }
+    const token = ++actionToken;
+    showStatus("Opening project…");
+    try {
+      const project = await repository.get(snapshot, id);
+      if (token !== actionToken || !snapshotIsCurrent(snapshot)) return;
+      if (!project) throw new Error("That saved project is no longer available.");
+      analysisController.restoreProjectState(project.state);
+      activeProjectId = project.id;
+      activeProjectTitle = project.title;
+      showStatus(`Opened “${project.title}”.`, "success");
+    } catch (failure) {
+      if (token === actionToken && snapshotIsCurrent(snapshot)) showStatus(`Could not open project: ${failure?.message || "Please retry."}`, "error");
+    }
+  }
+
+  function openDialog(state, title, message) {
+    modalState = state;
+    modalReturnFocus = documentRef.activeElement;
+    dialogHeading.textContent = title;
+    dialogMessage.textContent = message;
+    const isDelete = state.mode === "delete";
+    dialogInput.hidden = isDelete;
+    dialogInputLabel.hidden = isDelete;
+    dialogInput.value = isDelete ? "" : state.project.title;
+    dialogInput.setAttribute("aria-label", "Project title");
+    confirmButton.textContent = isDelete ? "Delete project" : "Save title";
+    if (dialogError) { dialogError.textContent = ""; dialogError.hidden = true; }
+    dialog.hidden = false;
+    if (typeof dialog.showModal === "function") dialog.showModal();
+    else dialog.open = true;
+    if (!isDelete) dialogInput.focus();
+    else confirmButton.focus();
+  }
+
+  function openEditDialog(project) { openDialog({ mode: "edit", project }, "Rename saved project", "Choose a title for this project."); }
+  function openDeleteDialog(project) { openDialog({ mode: "delete", project }, "Delete saved project?", `“${project.title}” will be removed from this session.`); }
+
+  async function confirmDialog() {
+    const state = modalState;
+    const snapshot = sessionSnapshot();
+    if (!state || !snapshot) { closeDialog(); return; }
+    if (state.mode === "edit" && !dialogInput.value.trim()) {
+      dialogError.textContent = "Enter a project title.";
+      dialogError.hidden = false;
+      dialogInput.focus();
+      return;
+    }
+    const token = ++actionToken;
+    confirmButton.disabled = true;
+    try {
+      if (state.mode === "delete") {
+        await repository.delete(snapshot, state.project.id);
+        if (token !== actionToken || modalState !== state || !snapshotIsCurrent(snapshot)) return;
+        projects = projects.filter((project) => project.id !== state.project.id);
+        if (activeProjectId === state.project.id) { activeProjectId = null; activeProjectTitle = ""; }
+        renderProjects();
+        closeDialog();
+        showStatus("Project deleted.", "success");
+      } else {
+        const renamed = await repository.save(snapshot, { ...state.project, title: dialogInput.value.trim() });
+        if (token !== actionToken || modalState !== state || !snapshotIsCurrent(snapshot)) return;
+        projects = projects.map((project) => project.id === renamed.id ? renamed : project);
+        if (activeProjectId === renamed.id) activeProjectTitle = renamed.title;
+        renderProjects();
+        closeDialog();
+        showStatus(`Renamed to “${renamed.title}”.`, "success");
+      }
+    } catch (failure) {
+      if (token === actionToken && modalState === state && snapshotIsCurrent(snapshot)) {
+        dialogError.textContent = `Could not update project: ${failure?.message || "Please retry."}`;
+        dialogError.hidden = false;
+      }
+    } finally {
+      if (token === actionToken && modalState === state && snapshotIsCurrent(snapshot)) confirmButton.disabled = false;
+    }
+  }
+
+  newButton.addEventListener("click", () => {
+    actionToken += 1;
+    closeDialog(false);
+    activeProjectId = null;
+    activeProjectTitle = "";
+    analysisController.clear();
+    saveButton.disabled = false;
+    showStatus("Started a new project.", "success");
+    documentRef.querySelector("#message")?.focus();
+  });
+  saveButton.addEventListener("click", () => { void saveProject(); });
+  confirmButton.addEventListener("click", () => { void confirmDialog(); });
+  cancelButton.addEventListener("click", () => closeDialog());
+  dialog.addEventListener("cancel", (event) => { event.preventDefault(); closeDialog(); });
+  dialog.addEventListener("click", (event) => { if (event.target === dialog) closeDialog(); });
+
+  return {
+    onSessionChange() { clearPrivateState(activeSession); },
+    async onSessionVerified() {
+      const snapshot = sessionSnapshot();
+      if (!snapshot) return;
+      repository.activateSession(snapshot, () => snapshotIsCurrent(snapshot));
+      activeSession = snapshot;
+      await loadProjects(snapshot);
+    },
+    clearPrivateState,
+    reload: () => loadProjects(),
+    getActiveProject: () => ({ id: activeProjectId, title: activeProjectTitle }),
+  };
+}
+
 export function bootstrapApplication({ documentRef, fetchImpl, authAdapter }) {
   let analysisController = null;
   let authController = null;
@@ -37,17 +376,28 @@ export function bootstrapApplication({ documentRef, fetchImpl, authAdapter }) {
     fetchImpl: authenticatedFetch,
     getSessionContext: () => authController?.getSessionContext(),
   });
+  const savedProjectsController = createSavedProjectsController({
+    documentRef,
+    repository: globalThis.briefReadyProjectsRepository ?? createInMemoryProjectsRepository(),
+    analysisController,
+    authAdapter,
+    getAuthController: () => authController,
+  });
   authController = createAuthController({
     documentRef,
     authAdapter,
     authenticatedFetch,
     onSessionChange: (previous, next) => {
-      if (previous?.uid && previous.uid !== next?.uid) analysisController?.clear();
+      if (previous?.uid && (previous.uid !== next?.uid || previous !== next)) analysisController?.clear();
+      savedProjectsController.onSessionChange(previous, next);
     },
     onSessionCandidate: (user) => { analysisController?.discardRestartDraftUnlessUid(user?.uid ?? null); },
-    onSessionVerified: (user) => { analysisController?.restoreRestartDraft(user.uid); },
+    onSessionVerified: async (user) => {
+      analysisController?.restoreRestartDraft(user.uid);
+      await savedProjectsController.onSessionVerified(user);
+    },
   });
-  return { authenticatedFetch, analysisController, authController };
+  return { authenticatedFetch, analysisController, authController, savedProjectsController };
 }
 
 class TimeoutError extends Error {}
@@ -1172,7 +1522,7 @@ export function createAnalysisController({
     }
   }
 
-  function renderAnalysis(data, note = "") {
+  function renderAnalysis(data, note = "", createEditableBrief = true) {
     original.textContent = data?.original_text ?? "";
     const isFallback = data?.analysis_mode === "fallback";
     analysis.dataset.mode = isFallback ? "fallback" : "ai";
@@ -1187,7 +1537,59 @@ export function createAnalysisController({
       noteElement.hidden = !note;
     }
     analysis.hidden = false;
-    void populateBrief(data);
+    if (createEditableBrief) void populateBrief(data);
+  }
+
+  function getProjectState() {
+    return {
+      request_text: message.value,
+      analysis: copyBriefState(originalAnalysisState),
+      brief: copyBriefState(briefState),
+      original_brief: copyBriefState(originalBriefState),
+      saved_brief: copyBriefState(savedBriefState),
+      brief_validated: briefValidated,
+      clarification_questions: copyBriefState(clarificationQuestions),
+      clarification_generated: clarificationGenerated,
+      clarification_no_candidates: clarificationNoCandidates,
+      clarification_snapshot: clarificationSnapshot,
+      clarification_outdated: clarificationAreOutdated,
+      clarification_question_counter: clarificationQuestionCounter,
+      manual_requirement_counter: manualRequirementCounter,
+    };
+  }
+
+  function restoreProjectState(savedState) {
+    if (!savedState || typeof savedState !== "object") return false;
+    clear();
+    message.value = typeof savedState.request_text === "string" ? savedState.request_text : "";
+    updateCount();
+    originalAnalysisState = copyBriefState(savedState.analysis);
+    if (originalAnalysisState) renderAnalysis(originalAnalysisState, "", false);
+    briefState = copyBriefState(savedState.brief);
+    originalBriefState = copyBriefState(savedState.original_brief);
+    savedBriefState = copyBriefState(savedState.saved_brief);
+    briefValidated = Boolean(savedState.brief_validated && savedBriefState);
+    if (briefState) {
+      if (!savedBriefState) savedBriefState = copyBriefState(briefState);
+      if (briefSection) briefSection.hidden = false;
+      renderBrief();
+    } else if (briefSection) {
+      briefSection.hidden = true;
+    }
+    clarificationQuestions = Array.isArray(savedState.clarification_questions)
+      ? copyBriefState(savedState.clarification_questions)
+      : [];
+    clarificationGenerated = Boolean(savedState.clarification_generated);
+    clarificationNoCandidates = Boolean(savedState.clarification_no_candidates);
+    clarificationSnapshot = typeof savedState.clarification_snapshot === "string" ? savedState.clarification_snapshot : null;
+    clarificationAreOutdated = Boolean(savedState.clarification_outdated);
+    clarificationQuestionCounter = Number.isInteger(savedState.clarification_question_counter) ? savedState.clarification_question_counter : 0;
+    manualRequirementCounter = Number.isInteger(savedState.manual_requirement_counter) ? savedState.manual_requirement_counter : 0;
+    clarificationGenerating = false;
+    clarificationPendingFingerprint = null;
+    clarificationController = null;
+    renderClarificationQuestions();
+    return true;
   }
 
   function isCurrent(task) {
@@ -1551,6 +1953,8 @@ export function createAnalysisController({
     clear,
     submit,
     renderAnalysis,
+    getProjectState,
+    restoreProjectState,
     restoreRestartDraft,
     discardRestartDraftUnlessUid,
     getBriefState: () => copyBriefState(briefState),

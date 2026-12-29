@@ -64,6 +64,22 @@
 
   <main id="workspace" hidden>
     <p id="workspace-auth-notice" class="auth-banner" role="status" aria-live="polite" hidden></p>
+    <section id="saved-projects" class="saved-projects panel" aria-labelledby="saved-projects-heading">
+      <div class="saved-projects-heading">
+        <div>
+          <p class="eyebrow">Your workspace</p>
+          <h2 id="saved-projects-heading">Saved Projects</h2>
+        </div>
+        <div class="saved-project-controls">
+          <button id="new-project-button" type="button">New Project</button>
+          <button id="save-project-button" type="button">Save Project</button>
+        </div>
+      </div>
+      <p id="saved-projects-loading" class="brief-loading" role="status" aria-live="polite" hidden></p>
+      <p id="saved-projects-status" class="saved-projects-status" role="status" aria-live="polite" hidden></p>
+      <p id="saved-projects-empty" class="saved-projects-empty">No saved projects yet.</p>
+      <ul id="saved-project-list" class="saved-project-list" aria-label="Saved projects"></ul>
+    </section>
     <div class="intro">
       <div>
         <h1>Client request</h1>
@@ -199,5 +215,18 @@
       </section>
     </div>
   </main>
+  <dialog id="project-dialog" class="project-dialog" aria-labelledby="project-dialog-heading" aria-describedby="project-dialog-message" hidden>
+    <div class="project-dialog-card">
+      <h2 id="project-dialog-heading">Saved project</h2>
+      <p id="project-dialog-message"></p>
+      <label id="project-dialog-title-label" for="project-dialog-title">Project title</label>
+      <input id="project-dialog-title" type="text" maxlength="200" autocomplete="off">
+      <p id="project-dialog-error" class="brief-error" role="alert" hidden></p>
+      <div class="project-dialog-actions">
+        <button id="project-dialog-cancel" type="button">Cancel</button>
+        <button id="project-dialog-confirm" type="button">Continue</button>
+      </div>
+    </div>
+  </dialog>
 </body>
 </html>

@@ -75,6 +75,8 @@ function adapter(overrides = {}) {
 }
 
 const appSelectors = [
+  "#saved-projects", "#saved-project-list", "#saved-projects-status", "#saved-projects-empty", "#saved-projects-loading", "#save-project-button", "#new-project-button",
+  "#project-dialog", "#project-dialog-heading", "#project-dialog-message", "#project-dialog-title", "#project-dialog-title-label", "#project-dialog-error", "#project-dialog-confirm", "#project-dialog-cancel",
   "#request-form", "#controls", "#message", "#count", "#original", "#error", "#loading", "#loading-progress", "#analysis", "#clear-button", "#analysis-note", "#analysis-mode", "#unresponsive-notice", "#restart-ai-button", "#project-type",
   "#confirmed-list", '[data-empty="confirmed"]', "#confirmed-count", "#confirmed-label", "#unclear-list", '[data-empty="unclear"]', "#unclear-count", "#unclear-label", "#missing-list", '[data-empty="missing"]', "#missing-count", "#missing-label",
   "#editable-brief", "#brief-status", "#brief-title", "#brief-loading", "#brief-error", "#brief-original-analysis", "#brief-confirmed-list", "#brief-unclear-list", "#brief-missing-list", "#add-confirmed-item", "#add-unclear-item", "#add-missing-item", "#save-brief-button", "#reset-brief-button",
