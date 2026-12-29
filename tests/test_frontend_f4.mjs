@@ -119,8 +119,9 @@ function fallbackQuestions(brief) {
   };
 }
 
-function makeController({ llmCreate, fallbackImpl, validateQuestionImpl, createImpl, validateBriefImpl } = {}) {
+function makeController({ llmCreate, fallbackImpl, validateQuestionImpl, createImpl, validateBriefImpl, timeoutOverrides } = {}) {
   const elements = new Map(selectors.map((selector) => [selector, new Element()]));
+  elements.get("#unresponsive-notice").hidden = true;
   const documentRef = {
     body: new Element("body"),
     activeElement: null,
@@ -179,6 +180,7 @@ function makeController({ llmCreate, fallbackImpl, validateQuestionImpl, createI
     },
     getGpu: () => ({ requestAdapter: async () => ({}) }),
     loadWebLLM: async () => ({ CreateMLCEngine: async () => { engineCreations += 1; return model; } }),
+    timeoutOverrides,
     sessionStorageRef: null,
   });
   return { controller, elements, calls, model, getGenerationCalls: () => generationCalls, getEngineCreations: () => engineCreations };
@@ -262,6 +264,35 @@ test("invalid AI output gets one corrective retry then uses the fallback API", a
   assert.equal(findClass(app.elements.get("#questions-list"), "question-source").textContent, "Fallback");
 });
 
+test("accepts a backend fallback question longer than 2,000 characters for a maximum-length requirement", async () => {
+  const requirementText = "r".repeat(2_000);
+  let fallbackQuestion = "";
+  const longRequirementAnalysis = {
+    ...analysis,
+    unclear: [{ requirement: requirementText, evidence: "The budget remains open.", reason: "The range is unclear." }],
+    missing: [],
+  };
+  const app = makeController({
+    llmCreate: async () => ({ choices: [{ message: { content: "invalid JSON" } }] }),
+    fallbackImpl: (brief) => {
+      const requirement = brief.requirements.find((item) => item.category === "unclear");
+      fallbackQuestion = `Could you clarify ${requirement.requirement}?`;
+      return response(200, {
+        generation_mode: "fallback",
+        questions: [{ id: "q-long", requirement_ids: [requirement.id], question: fallbackQuestion, source: "fallback" }],
+      });
+    },
+  });
+  await validate(app, longRequirementAnalysis);
+  app.elements.get("#generate-questions-button").dispatch("click");
+  await tick();
+
+  assert.ok(fallbackQuestion.length > 2_000);
+  assert.equal(app.controller.getClarificationQuestions()[0].question, fallbackQuestion);
+  assert.equal(app.controller.getClarificationQuestions()[0].source, "fallback");
+  assert.equal(app.elements.get("#questions-error").hidden, true);
+});
+
 test("HTTP 400 from fallback shows an error and preserves previously displayed questions", async () => {
   let failFallback = false;
   const app = makeController({
@@ -333,8 +364,9 @@ test("editing generated question changes its source to Manual while select, add,
   assert.equal(app.controller.getClarificationQuestions()[0].requirement_ids.join(","), "req-2,req-3");
 });
 
-test("F2 and F4 serialize access to the same WebLLM generation engine", async () => {
+test("F2 waits through delayed F4 generation without treating lock contention as an engine timeout", async () => {
   let resolveFirstGeneration;
+  let firstGenerationResolved = false;
   let active = 0;
   let maxActive = 0;
   const app = makeController({ llmCreate: async (_options, call) => {
@@ -343,6 +375,8 @@ test("F2 and F4 serialize access to the same WebLLM generation engine", async ()
     if (call === 1) {
       return new Promise((resolve) => {
         resolveFirstGeneration = () => {
+          if (firstGenerationResolved) return;
+          firstGenerationResolved = true;
           active -= 1;
           resolve({ choices: [{ message: { content: modelQuestionOutput() } }] });
         };
@@ -355,7 +389,7 @@ test("F2 and F4 serialize access to the same WebLLM generation engine", async ()
       unclear: [{ requirement: "Budget", evidence: "Budget", reason: "Budget is open." }],
       missing: [],
     }) } }] };
-  } });
+  }, timeoutOverrides: { engineWait: 10 } });
   await validate(app);
   app.elements.get("#generate-questions-button").dispatch("click");
   await tick();
@@ -363,13 +397,88 @@ test("F2 and F4 serialize access to the same WebLLM generation engine", async ()
   const replacement = app.controller.submit("Replacement request with Budget details.");
   await tick();
   assert.equal(app.getGenerationCalls(), 1);
-  resolveFirstGeneration();
-  await replacement;
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(app.elements.get("#unresponsive-notice").hidden, true);
+  } finally {
+    resolveFirstGeneration();
+    await replacement;
+  }
   await tick();
   assert.equal(app.getGenerationCalls(), 2);
   assert.equal(maxActive, 1);
   assert.equal(app.getEngineCreations(), 1);
   assert.deepEqual(app.controller.getClarificationQuestions(), []);
+});
+
+test("regeneration refreshes manual requirement labels and clears confirmed or deleted associations", async () => {
+  const app = makeController({
+    llmCreate: async () => ({
+      choices: [{ message: { content: modelQuestionOutput(["req-2", "req-3"]) } }],
+    }),
+  });
+  await validate(app);
+
+  const addManualQuestion = (text, requirementId, selected = true) => {
+    app.elements.get("#add-question-button").dispatch("click");
+    const card = app.elements.get("#questions-list").lastElementChild;
+    const questionInput = card.querySelector("textarea");
+    questionInput.value = text;
+    questionInput.dispatch("input");
+    const selector = card.querySelector("select");
+    selector.value = requirementId;
+    selector.dispatch("change");
+    const checkbox = card.querySelector("input");
+    checkbox.checked = selected;
+    checkbox.dispatch("change");
+    return app.controller.getClarificationQuestions().at(-1).id;
+  };
+  const budgetQuestionId = addManualQuestion("Keep this edited budget question.", "req-2", false);
+  const launchQuestionId = addManualQuestion("Keep this launch question.", "req-3");
+
+  const budgetRow = app.elements.get("#brief-unclear-list").children[0];
+  budgetRow.querySelector("textarea").value = "Updated budget requirement wording";
+  budgetRow.querySelector("textarea").dispatch("input");
+  app.elements.get("#save-brief-button").dispatch("click");
+  await tick();
+  app.elements.get("#generate-questions-button").dispatch("click");
+  await tick();
+
+  let manualBudget = app.controller.getClarificationQuestions().find((item) => item.id === budgetQuestionId);
+  let manualLaunch = app.controller.getClarificationQuestions().find((item) => item.id === launchQuestionId);
+  assert.deepEqual(manualBudget.requirement_ids, ["req-2"]);
+  assert.deepEqual(manualBudget.requirement_labels, ["Updated budget requirement wording"]);
+  assert.equal(manualBudget.question, "Keep this edited budget question.");
+  assert.equal(manualBudget.selected, false);
+  assert.deepEqual(manualLaunch.requirement_labels, ["Launch date"]);
+
+  const updatedBudgetRow = app.elements.get("#brief-unclear-list").children[0];
+  updatedBudgetRow.querySelector("select").value = "confirmed";
+  updatedBudgetRow.querySelector("select").dispatch("change");
+  app.elements.get("#save-brief-button").dispatch("click");
+  await tick();
+  app.elements.get("#generate-questions-button").dispatch("click");
+  await tick();
+
+  manualBudget = app.controller.getClarificationQuestions().find((item) => item.id === budgetQuestionId);
+  manualLaunch = app.controller.getClarificationQuestions().find((item) => item.id === launchQuestionId);
+  assert.deepEqual(manualBudget.requirement_ids, []);
+  assert.deepEqual(manualBudget.requirement_labels, []);
+  assert.equal(manualBudget.question, "Keep this edited budget question.");
+  assert.equal(manualBudget.selected, false);
+  assert.deepEqual(manualLaunch.requirement_ids, ["req-3"]);
+
+  app.elements.get("#brief-missing-list").children[0].querySelector("button").dispatch("click");
+  app.elements.get("#save-brief-button").dispatch("click");
+  await tick();
+  app.elements.get("#generate-questions-button").dispatch("click");
+  await tick();
+
+  manualLaunch = app.controller.getClarificationQuestions().find((item) => item.id === launchQuestionId);
+  assert.deepEqual(manualLaunch.requirement_ids, []);
+  assert.deepEqual(manualLaunch.requirement_labels, []);
+  assert.equal(manualLaunch.question, "Keep this launch question.");
+  assert.equal(manualLaunch.selected, true);
 });
 
 test("stale question responses are ignored after a brief edit, Clear, or replacement analysis", async () => {

@@ -372,7 +372,7 @@ export function createAnalysisController({
         || Object.keys(item).sort().join(",") !== "id,question,requirement_ids,source"
         || typeof item.id !== "string"
         || typeof item.question !== "string" || !item.question.trim()
-        || item.question.length > 2_000
+        || (expectedMode === "ai" && item.question.length > 2_000)
         || item.source !== expectedMode || !Array.isArray(item.requirement_ids)
         || !item.requirement_ids.length || item.requirement_ids.some((id) => !unresolvedIds.has(id))
         || new Set(item.requirement_ids).size !== item.requirement_ids.length) {
@@ -468,9 +468,17 @@ export function createAnalysisController({
 
   function commitGeneratedQuestions(results, brief, fingerprint) {
     const requirementById = new Map(brief.requirements.map((item) => [item.id, item]));
-    const validIds = new Set(requirementById.keys());
-    const manualQuestions = clarificationQuestions.filter((item) => item.manual
-      && (item.requirement_ids ?? []).every((id) => validIds.has(id)));
+    const manualQuestions = clarificationQuestions.filter((item) => item.manual).map((item) => {
+      const requirementIds = (item.requirement_ids ?? []).filter((id) => {
+        const requirement = requirementById.get(id);
+        return requirement && ["unclear", "missing"].includes(requirement.category);
+      });
+      return {
+        ...item,
+        requirement_ids: requirementIds,
+        requirement_labels: requirementIds.map((id) => requirementById.get(id).requirement),
+      };
+    });
     clarificationQuestions = [
       ...results.map((item) => {
         const requirementIds = [...item.requirement_ids];
@@ -1176,21 +1184,27 @@ export function createAnalysisController({
   async function waitForEngineIdle(isCurrentRequest = () => true) {
     while (activeGenerationPromise) {
       const previous = activeGenerationPromise;
-      try {
-        await withTimeout(previous.done, timeout.engineWait, "The local AI engine is still finishing an earlier request.");
-      } catch (failure) {
-        if (!isCurrentRequest()) return false;
-        if (failure instanceof TimeoutError) markEngineUnresponsive();
-        throw failure;
-      }
+      const outcome = await Promise.race([
+        previous.done.then(() => "finished"),
+        previous.timedOut,
+      ]);
       if (!isCurrentRequest()) return false;
+      if (outcome === "timed-out") {
+        markEngineUnresponsive();
+        throw new TimeoutError("The earlier local AI generation timed out.");
+      }
     }
     return isCurrentRequest();
   }
 
   function startGeneration(model, messages, jsonSchema) {
     let resolveDone;
-    const record = { done: new Promise((resolve) => { resolveDone = resolve; }) };
+    let resolveTimedOut;
+    const record = {
+      done: new Promise((resolve) => { resolveDone = resolve; }),
+      timedOut: new Promise((resolve) => { resolveTimedOut = () => resolve("timed-out"); }),
+      signalTimeout: () => resolveTimedOut(),
+    };
     const operation = Promise.resolve().then(() => model.chat.completions.create({
       messages,
       temperature: 0,
@@ -1204,18 +1218,22 @@ export function createAnalysisController({
       resolveDone();
     };
     operation.then(finish, finish);
-    return operation;
+    return { operation, record };
   }
 
   async function runSharedGeneration(model, messages, jsonSchema, isCurrentRequest) {
     while (await waitForEngineIdle(isCurrentRequest)) {
       if (!isCurrentRequest()) return null;
       if (activeGenerationPromise) continue;
+      const generation = startGeneration(model, messages, jsonSchema);
       return withTimeout(
-        startGeneration(model, messages, jsonSchema),
+        generation.operation,
         timeout.generation,
         "Local AI generation timed out.",
-        () => safelyInterrupt(engine),
+        () => {
+          generation.record.signalTimeout();
+          return safelyInterrupt(engine);
+        },
       );
     }
     return null;
