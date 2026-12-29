@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Client request | BriefReady</title>
   <link rel="stylesheet" href="styles.css">
-  <script src="app.js" defer></script>
+  <script type="module" src="app.js"></script>
 </head>
 <body>
   <header class="brand">
@@ -54,10 +54,15 @@
                 <path d="M3 10h14m-6-6 6 6-6 6"/>
               </svg>
             </button>
-            <button type="reset">Clear</button>
           </div>
         </fieldset>
-        <p id="loading" role="status"></p>
+        <p id="loading" role="status" aria-live="polite"></p>
+        <div id="unresponsive-notice" class="engine-notice" role="status" aria-live="polite" hidden>
+          <p>The AI engine became unresponsive. Rule-based fallback results are being used.</p>
+          <button id="restart-ai-button" type="button">Restart AI</button>
+        </div>
+        <progress id="loading-progress" max="100" value="0" aria-label="Model download progress" hidden></progress>
+        <button id="clear-button" type="reset">Clear</button>
       </form>
 
       <section aria-labelledby="result-heading">
@@ -68,6 +73,36 @@
           Original request
         </h2>
         <p id="original" aria-live="polite"></p>
+      </section>
+
+      <section id="analysis" aria-labelledby="analysis-heading" hidden>
+        <div class="analysis-heading">
+          <div>
+            <p class="eyebrow">Requirement analysis</p>
+            <h2 id="analysis-heading">Project brief</h2>
+          </div>
+          <span id="analysis-mode" class="mode-badge"></span>
+        </div>
+        <p class="project-type-label">Project type</p>
+        <p id="project-type" class="project-type"></p>
+        <p id="analysis-note" class="analysis-note" hidden></p>
+        <div class="requirement-groups">
+          <section class="requirement-group confirmed" aria-labelledby="confirmed-heading">
+            <div class="group-heading"><h3 id="confirmed-heading">Confirmed</h3><span class="count-wrap"><span id="confirmed-count" class="group-count">0</span><span id="confirmed-label" class="count-label">items</span></span></div>
+            <p class="group-help">Clearly stated in the request.</p>
+            <ul id="confirmed-list"></ul><p class="empty-state" data-empty="confirmed">No confirmed requirements found.</p>
+          </section>
+          <section class="requirement-group unclear" aria-labelledby="unclear-heading">
+            <div class="group-heading"><h3 id="unclear-heading">Unclear</h3><span class="count-wrap"><span id="unclear-count" class="group-count">0</span><span id="unclear-label" class="count-label">items</span></span></div>
+            <p class="group-help">Mentioned, but more detail is needed.</p>
+            <ul id="unclear-list"></ul><p class="empty-state" data-empty="unclear">Nothing needs clarification.</p>
+          </section>
+          <section class="requirement-group missing" aria-labelledby="missing-heading">
+            <div class="group-heading"><h3 id="missing-heading">Missing</h3><span class="count-wrap"><span id="missing-count" class="group-count">0</span><span id="missing-label" class="count-label">items</span></span></div>
+            <p class="group-help">Useful details not found in the request.</p>
+            <ul id="missing-list"></ul><p class="empty-state" data-empty="missing">No missing requirements found.</p>
+          </section>
+        </div>
       </section>
     </div>
   </main>
