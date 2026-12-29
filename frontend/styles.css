@@ -264,6 +264,125 @@ h2 svg, #loading {
   font-size: 0.875rem;
 }
 
+.editable-brief {
+  margin-top: 1.5rem;
+  padding: 1.25rem;
+  border: 1px solid #cbd9d2;
+  border-radius: 1rem;
+  background: #fff;
+}
+
+.brief-heading, .brief-fields {
+  display: grid;
+  gap: 0.85rem;
+}
+
+.brief-heading {
+  grid-template-columns: 1fr auto;
+  align-items: center;
+}
+
+.brief-heading h2 {
+  margin-top: 0.2rem;
+}
+
+.brief-status {
+  padding: 0.3rem 0.65rem;
+  border-radius: 999px;
+  background: #e7f5ef;
+  color: #075f50;
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+
+.brief-status[data-edited="true"] {
+  background: #fff2dc;
+  color: #885500;
+}
+
+.brief-fields {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin-top: 1rem;
+}
+
+.brief-fields label {
+  display: grid;
+  gap: 0.35rem;
+  color: #344944;
+  font-size: 0.9rem;
+  font-weight: 650;
+}
+
+.brief-fields input, .brief-fields textarea, .brief-item-input {
+  width: 100%;
+  min-width: 0;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid #bdcbc4;
+  border-radius: 0.5rem;
+  background: #fff;
+  color: var(--ink);
+  font: inherit;
+  font-weight: 400;
+}
+
+.brief-summary-label {
+  grid-column: 1 / -1;
+}
+
+.brief-fields textarea {
+  resize: vertical;
+}
+
+.brief-groups {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.875rem;
+  margin-top: 1.25rem;
+}
+
+.brief-group {
+  min-width: 0;
+  padding: 0.9rem;
+  border: 1px solid #dce5e0;
+  border-radius: 0.75rem;
+  background: #f9fbfa;
+}
+
+.brief-group h3 {
+  margin: 0;
+}
+
+.brief-group ul {
+  display: grid;
+  gap: 0.55rem;
+  margin: 0.75rem 0;
+  padding: 0;
+  list-style: none;
+}
+
+.brief-item-row {
+  display: flex;
+  align-items: start;
+  gap: 0.4rem;
+}
+
+.brief-item-input {
+  flex: 1;
+}
+
+.brief-remove {
+  min-height: 2.5rem;
+  padding: 0.4rem 0.65rem;
+}
+
+.brief-reset {
+  margin-top: 1rem;
+}
+
+#editable-brief[hidden] {
+  display: none;
+}
+
 .requirement-groups {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -366,8 +485,18 @@ h2 svg, #loading {
 }
 
 @media (max-width: 46rem) {
-  .requirement-groups {
+  .requirement-groups, .brief-groups {
     grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 32rem) {
+  .brief-fields {
+    grid-template-columns: 1fr;
+  }
+
+  .brief-summary-label {
+    grid-column: auto;
   }
 }
 

@@ -65,6 +65,13 @@ export function createAnalysisController({
   const loading = get("#loading");
   const loadingProgress = get("#loading-progress");
   const analysis = get("#analysis");
+  const briefSection = get("#editable-brief");
+  const briefStatus = get("#brief-status");
+  const briefFields = {
+    title: get("#brief-title"),
+    project_type: get("#brief-project-type"),
+    summary: get("#brief-summary"),
+  };
   const clearButton = get("#clear-button");
   const unresponsiveNotice = get("#unresponsive-notice");
   const restartButton = get("#restart-ai-button");
@@ -77,6 +84,8 @@ export function createAnalysisController({
   let requestToken = 0;
   let activeTask = null;
   let engineUnresponsive = false;
+  let briefState = null;
+  let analysisBriefState = null;
 
   function markEngineUnresponsive() {
     engineUnresponsive = true;
@@ -108,6 +117,96 @@ export function createAnalysisController({
     if (note) {
       note.textContent = "";
       note.hidden = true;
+    }
+    resetBriefState();
+  }
+
+  function copyBriefState(state) {
+    return state ? {
+      title: state.title,
+      project_type: state.project_type,
+      summary: state.summary,
+      confirmed: [...state.confirmed],
+      unclear: [...state.unclear],
+      missing: [...state.missing],
+    } : null;
+  }
+
+  function updateBriefStatus() {
+    if (!briefState || !briefStatus) return;
+    const edited = JSON.stringify(briefState) !== JSON.stringify(analysisBriefState);
+    briefStatus.textContent = edited ? "Edited" : "From analysis";
+    briefStatus.dataset.edited = String(edited);
+  }
+
+  function renderBriefItems(kind) {
+    const list = get(`#brief-${kind}-list`);
+    if (!list || !briefState) return;
+    list.replaceChildren();
+    briefState[kind].forEach((text, index) => {
+      const row = documentRef.createElement("li");
+      row.className = "brief-item-row";
+      const input = documentRef.createElement("input");
+      input.className = "brief-item-input";
+      input.type = "text";
+      input.value = text;
+      input.setAttribute("aria-label", `${kind} item ${index + 1}`);
+      input.addEventListener("input", () => {
+        briefState[kind][index] = input.value;
+        updateBriefStatus();
+      });
+      const remove = documentRef.createElement("button");
+      remove.className = "brief-remove";
+      remove.type = "button";
+      remove.textContent = "Remove";
+      remove.setAttribute("aria-label", `Remove ${kind} item ${index + 1}`);
+      remove.addEventListener("click", () => {
+        briefState[kind].splice(index, 1);
+        renderBriefItems(kind);
+        updateBriefStatus();
+      });
+      row.append(input, remove);
+      list.append(row);
+    });
+  }
+
+  function renderBrief() {
+    if (!briefState || !briefSection) return;
+    briefSection.hidden = false;
+    for (const field of Object.keys(briefFields)) {
+      if (briefFields[field]) briefFields[field].value = briefState[field];
+    }
+    for (const kind of ["confirmed", "unclear", "missing"]) renderBriefItems(kind);
+    updateBriefStatus();
+  }
+
+  function populateBrief(data) {
+    const projectType = typeof data?.project_type === "string" ? data.project_type : "Project";
+    const state = {
+      title: `${projectType} Project Brief`,
+      project_type: projectType,
+      summary: data?.original_text ?? "",
+      confirmed: (Array.isArray(data?.confirmed) ? data.confirmed : []).map((item) => typeof item === "string" ? item : item?.requirement ?? ""),
+      unclear: (Array.isArray(data?.unclear) ? data.unclear : []).map((item) => typeof item === "string" ? item : item?.requirement ?? ""),
+      missing: (Array.isArray(data?.missing) ? data.missing : []).map((item) => typeof item === "string" ? item : item?.requirement ?? ""),
+    };
+    analysisBriefState = copyBriefState(state);
+    briefState = copyBriefState(state);
+    renderBrief();
+  }
+
+  function resetBriefState() {
+    briefState = null;
+    analysisBriefState = null;
+    if (briefSection) briefSection.hidden = true;
+    for (const field of Object.values(briefFields)) if (field) field.value = "";
+    for (const kind of ["confirmed", "unclear", "missing"]) {
+      const list = get(`#brief-${kind}-list`);
+      if (list) list.replaceChildren();
+    }
+    if (briefStatus) {
+      briefStatus.textContent = "From analysis";
+      briefStatus.dataset.edited = "false";
     }
   }
 
@@ -297,6 +396,7 @@ export function createAnalysisController({
       noteElement.hidden = !note;
     }
     analysis.hidden = false;
+    populateBrief(data);
   }
 
   function isCurrent(task) {
@@ -589,6 +689,29 @@ export function createAnalysisController({
   }
 
   message.addEventListener("input", updateCount);
+  for (const field of Object.keys(briefFields)) {
+    briefFields[field]?.addEventListener("input", () => {
+      if (!briefState) return;
+      briefState[field] = briefFields[field].value;
+      updateBriefStatus();
+    });
+  }
+  for (const kind of ["confirmed", "unclear", "missing"]) {
+    get(`#add-${kind}-item`)?.addEventListener("click", () => {
+      if (!briefState) return;
+      briefState[kind].push("");
+      renderBriefItems(kind);
+      updateBriefStatus();
+      const list = get(`#brief-${kind}-list`);
+      const lastRow = list?.children?.[list.children.length - 1];
+      lastRow?.querySelector("input")?.focus();
+    });
+  }
+  get("#reset-brief-button")?.addEventListener("click", () => {
+    if (!analysisBriefState) return;
+    briefState = copyBriefState(analysisBriefState);
+    renderBrief();
+  });
   form.addEventListener("reset", (event) => {
     event.preventDefault();
     clear();
@@ -603,6 +726,7 @@ export function createAnalysisController({
     clear,
     submit,
     renderAnalysis,
+    getBriefState: () => copyBriefState(briefState),
     getEngineState: () => ({ engine, engineInitialization, activeGenerationPromise }),
   };
 }
