@@ -1,3 +1,30 @@
+const FIREBASE_VERSION = "13.5.1";
+const FIREBASE_CONFIG = Object.freeze({
+  apiKey: "AIzaSyB-Pjzlz6y_hzL1sKXme3A-UfJB0uHu3eI",
+  authDomain: "briefready-963b9.firebaseapp.com",
+  projectId: "briefready-963b9",
+  storageBucket: "briefready-963b9.firebasestorage.app",
+  messagingSenderId: "124707514948",
+  appId: "1:124707514948:web:c1feb19e3bedead61eaa11",
+});
+
+export async function createLiveFirebaseAuthAdapter(config = FIREBASE_CONFIG) {
+  const appSdkUrl = `https://www.gstatic.com/firebasejs/${FIREBASE_VERSION}/firebase-app.js`;
+  const authSdkUrl = `https://www.gstatic.com/firebasejs/${FIREBASE_VERSION}/firebase-auth.js`;
+  const [appSdk, authSdk] = await Promise.all([import(appSdkUrl), import(authSdkUrl)]);
+  return initializeFirebaseAuthAdapter({
+    config,
+    initializeApp: appSdk.initializeApp,
+    getAuth: authSdk.getAuth,
+    api: {
+      createUserWithEmailAndPassword: authSdk.createUserWithEmailAndPassword,
+      signInWithEmailAndPassword: authSdk.signInWithEmailAndPassword,
+      signOut: authSdk.signOut,
+      onAuthStateChanged: authSdk.onAuthStateChanged,
+    },
+  });
+}
+
 export function createFirebaseAuthAdapter({ auth, api }) {
   if (!auth || !api) throw new Error("Firebase Auth and its modular SDK functions are required.");
   const { createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut, onAuthStateChanged } = api;
@@ -22,8 +49,8 @@ export function initializeFirebaseAuthAdapter({ config, initializeApp, getAuth, 
   return createFirebaseAuthAdapter({ auth: getAuth(app), api });
 }
 
-export function createUnconfiguredAuthAdapter() {
-  const missingConfig = async () => { throw new Error("Firebase Auth is not configured yet. Connect the shared BriefReady Firebase web config to continue."); };
+export function createUnconfiguredAuthAdapter(message = "Firebase Auth is not configured yet. Connect the shared BriefReady Firebase web config to continue.") {
+  const missingConfig = async () => { throw new Error(message); };
   return {
     register: missingConfig,
     login: missingConfig,

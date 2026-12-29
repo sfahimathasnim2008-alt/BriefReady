@@ -1,4 +1,4 @@
-import { createAuthenticatedFetch, createAuthController, createUnconfiguredAuthAdapter } from "./auth.js";
+import { createAuthenticatedFetch, createAuthController, createLiveFirebaseAuthAdapter, createUnconfiguredAuthAdapter } from "./auth.js";
 
 export const WEBLLM_CDN = "https://cdn.jsdelivr.net/npm/@mlc-ai/web-llm@0.2.89/+esm";
 export const MODEL_ID = "Qwen2.5-3B-Instruct-q4f16_1-MLC";
@@ -1473,14 +1473,21 @@ export function createAnalysisController({
 }
 
 if (typeof document !== "undefined") {
-  const authAdapter = globalThis.briefReadyAuthAdapter ?? createUnconfiguredAuthAdapter();
-  let analysisController = null;
-  let authController = null;
-  const authenticatedFetch = createAuthenticatedFetch((...args) => fetch(...args), authAdapter, () => authController?.expireSession());
-  analysisController = createAnalysisController({ documentRef: document, fetchImpl: authenticatedFetch });
-  authController = createAuthController({
-    documentRef: document,
-    authAdapter,
-    onSessionChange: () => analysisController?.clear(),
-  });
+  void (async () => {
+    let authAdapter;
+    try {
+      authAdapter = globalThis.briefReadyAuthAdapter ?? await createLiveFirebaseAuthAdapter();
+    } catch (failure) {
+      authAdapter = createUnconfiguredAuthAdapter(failure?.message || "Firebase Auth could not load. Check the network and try again.");
+    }
+    let analysisController = null;
+    let authController = null;
+    const authenticatedFetch = createAuthenticatedFetch((...args) => fetch(...args), authAdapter, () => authController?.expireSession());
+    analysisController = createAnalysisController({ documentRef: document, fetchImpl: authenticatedFetch });
+    authController = createAuthController({
+      documentRef: document,
+      authAdapter,
+      onSessionChange: () => analysisController?.clear(),
+    });
+  })();
 }
