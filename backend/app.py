@@ -6,6 +6,12 @@ from werkzeug.exceptions import BadRequest, RequestEntityTooLarge
 from .analysis import ANALYSIS_JSON_SCHEMA, MODEL_ID, SYSTEM_PROMPT
 from .brief import MAX_ANALYSIS_BODY_BYTES, MAX_BRIEF_BODY_BYTES, create_brief, validate_brief
 from .fallback import build_fallback_analysis
+from .questions import (
+    QUESTIONS_JSON_SCHEMA,
+    QUESTIONS_SYSTEM_PROMPT,
+    build_fallback_questions,
+    validate_ai_questions,
+)
 from .validator import AnalysisValidationError, validate_analysis
 
 FRONTEND_DIR = Path(__file__).resolve().parents[1] / "frontend"
@@ -100,7 +106,7 @@ def _brief_request_text(analysis):
     return validate_request_text({"request_text": analysis.get("original_text")})
 
 
-def _brief_response(brief):
+def _serialize_brief(brief):
     # Preserve lone surrogates accepted by F2 as JSON escapes, since they
     # cannot be encoded directly in UTF-8.
     body = app.json.dumps(brief, ensure_ascii=False, separators=(",", ":")).encode(
@@ -108,7 +114,11 @@ def _brief_response(brief):
     )
     if len(body) > MAX_BRIEF_BODY_BYTES:
         raise ValueError("The normalized brief exceeds the size limit for validation.")
-    return app.response_class(body, mimetype="application/json")
+    return body
+
+
+def _brief_response(brief):
+    return app.response_class(_serialize_brief(brief), mimetype="application/json")
 
 
 @app.post("/api/brief/create")
@@ -128,3 +138,39 @@ def validate_brief_endpoint():
         return _brief_response(validate_brief(brief, request_text))
     except ValueError as error:
         return jsonify(error=str(error)), 400
+
+
+def _validate_question_brief(brief):
+    if not isinstance(brief, dict):
+        raise ValueError("brief must be an F3 brief object.")
+    request_text = _brief_request_text(brief.get("original_analysis"))
+    normalized = validate_brief(brief, request_text)
+    _serialize_brief(normalized)
+    return normalized
+
+
+@app.get("/api/questions/config")
+def questions_config():
+    return jsonify(model_id=MODEL_ID, system_prompt=QUESTIONS_SYSTEM_PROMPT, json_schema=QUESTIONS_JSON_SCHEMA)
+
+
+@app.post("/api/questions/fallback")
+def fallback_questions_endpoint():
+    try:
+        brief = _validate_question_brief(_read_brief_json(MAX_BRIEF_BODY_BYTES))
+    except ValueError as error:
+        return jsonify(error=str(error)), 400
+    return jsonify(build_fallback_questions(brief))
+
+
+@app.post("/api/questions/validate")
+def validate_questions_endpoint():
+    try:
+        data = _read_brief_json(MAX_BRIEF_BODY_BYTES)
+        if data.keys() != {"brief", "questions"}:
+            raise ValueError("Expected an object with exactly brief and questions.")
+        brief = _validate_question_brief(data["brief"])
+        result = validate_ai_questions(brief, data["questions"])
+    except ValueError as error:
+        return jsonify(error=str(error)), 400
+    return jsonify(result)
