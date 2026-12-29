@@ -37,7 +37,12 @@ export function createFirebaseAuthAdapter({ auth, api }) {
     logout: () => signOut(auth),
     restoreSession: async () => auth.currentUser ?? null,
     getIdToken: async (forceRefresh = false) => auth.currentUser?.getIdToken(forceRefresh) ?? null,
+    getCurrentUser: () => auth.currentUser ?? null,
     onAuthStateChanged: (callback) => onAuthStateChanged(auth, callback),
+    waitForInitialAuthState: () => new Promise((resolve) => {
+      let unsubscribe = () => {};
+      unsubscribe = onAuthStateChanged(auth, (user) => { unsubscribe(); resolve(user); });
+    }),
   };
 }
 
@@ -64,35 +69,95 @@ async function responseError(response) {
   try { return await (response.clone?.() ?? response).json(); } catch { return {}; }
 }
 
-export function createAuthenticatedFetch(fetchImpl, authAdapter, onUnauthorized = () => {}, onServiceUnavailable = () => {}) {
-  return async (url, options = {}) => {
-    const headers = new Headers(options.headers ?? {});
-    const token = await authAdapter?.getIdToken?.();
-    if (token) headers.set("Authorization", `Bearer ${token}`);
-    let response = await fetchImpl(url, { ...options, headers });
-    if (response.status === 401) {
-      const payload = await responseError(response);
-      if (payload.code === "TOKEN_EXPIRED") {
-        try {
-          const refreshedToken = await authAdapter?.getIdToken?.(true);
-          if (refreshedToken) {
-            const retryHeaders = new Headers(options.headers ?? {});
-            retryHeaders.set("Authorization", `Bearer ${refreshedToken}`);
-            response = await fetchImpl(url, { ...options, headers: retryHeaders });
-          }
-        } catch {}
-      }
-      if (response.status === 401) await onUnauthorized(payload);
-    }
-    if (response.status === 503) {
-      const payload = await responseError(response);
-      if (payload.code === "AUTH_UNAVAILABLE") await onServiceUnavailable(payload);
-    }
-    return response;
-  };
+export class AuthError extends Error {
+  constructor(status, code, message) {
+    super(message || "Authentication request failed.");
+    this.name = "AuthError";
+    this.status = status;
+    this.code = code || "AUTH_ERROR";
+  }
 }
 
-export function createAuthController({ documentRef, authAdapter, authenticatedFetch, storage, matchMedia = globalThis.matchMedia, onSessionChange = () => {} }) {
+export class StaleAuthRequestError extends Error {
+  constructor() { super("The authentication session changed while this request was pending."); this.name = "StaleAuthRequestError"; }
+}
+
+export function createAuthenticatedFetch(fetchImpl, authAdapter, onUnauthorized = () => {}, onServiceUnavailable = () => {}, getSessionContext = () => null) {
+  const activeControllers = new Set();
+  const contextIsCurrent = (started) => {
+    if (!started) return true;
+    const current = getSessionContext();
+    const firebaseUser = authAdapter?.getCurrentUser?.();
+    return current?.generation === started.generation
+      && current?.uid === started.uid
+      && (typeof authAdapter?.getCurrentUser !== "function" || firebaseUser?.uid === started.uid);
+  };
+  const authenticatedFetch = async (url, options = {}) => {
+    const started = getSessionContext();
+    const controller = new AbortController();
+    const externalSignal = options.signal;
+    const abortFromCaller = () => controller.abort();
+    if (externalSignal?.aborted) controller.abort();
+    else externalSignal?.addEventListener("abort", abortFromCaller, { once: true });
+    activeControllers.add(controller);
+    const request = (token) => {
+      const headers = new Headers(options.headers ?? {});
+      if (token) headers.set("Authorization", `Bearer ${token}`);
+      return fetchImpl(url, { ...options, headers, signal: controller.signal });
+    };
+    try {
+      const token = await authAdapter?.getIdToken?.();
+      if (!contextIsCurrent(started)) throw new StaleAuthRequestError();
+      let response = await request(token);
+      if (!contextIsCurrent(started)) throw new StaleAuthRequestError();
+      if (response.status === 401) {
+        const payload = await responseError(response);
+        if (!contextIsCurrent(started)) throw new StaleAuthRequestError();
+        if (payload.code === "TOKEN_EXPIRED") {
+          let refreshedToken;
+          try { refreshedToken = await authAdapter?.getIdToken?.(true); } catch (failure) {
+            if (!contextIsCurrent(started)) throw new StaleAuthRequestError();
+            throw new AuthError(0, "TOKEN_REFRESH_UNAVAILABLE", failure?.message || "Token refresh is temporarily unavailable. Please retry.");
+          }
+          if (!contextIsCurrent(started)) throw new StaleAuthRequestError();
+          if (!refreshedToken) {
+            await onUnauthorized(new AuthError(401, "UNAUTHORIZED", "Your session expired. Log in again."), started);
+            throw new AuthError(401, "UNAUTHORIZED", "Your session expired. Log in again.");
+          }
+          response = await request(refreshedToken);
+          if (!contextIsCurrent(started)) throw new StaleAuthRequestError();
+        }
+        if (response.status === 401) {
+          const finalPayload = await responseError(response);
+          if (!contextIsCurrent(started)) throw new StaleAuthRequestError();
+          const authFailure = new AuthError(401, finalPayload.code || payload.code || "UNAUTHORIZED", finalPayload.error);
+          await onUnauthorized(authFailure, started);
+          throw authFailure;
+        }
+      }
+      if (response.status === 503) {
+        const payload = await responseError(response);
+        if (!contextIsCurrent(started)) throw new StaleAuthRequestError();
+        if (payload.code === "AUTH_UNAVAILABLE") {
+          const authFailure = new AuthError(503, payload.code, payload.error);
+          await onServiceUnavailable(authFailure, started);
+          throw authFailure;
+        }
+      }
+      return response;
+    } finally {
+      externalSignal?.removeEventListener("abort", abortFromCaller);
+      activeControllers.delete(controller);
+    }
+  };
+  authenticatedFetch.invalidateSession = () => {
+    for (const controller of activeControllers) controller.abort();
+    activeControllers.clear();
+  };
+  return authenticatedFetch;
+}
+
+export function createAuthController({ documentRef, authAdapter, authenticatedFetch, storage, matchMedia = globalThis.matchMedia, onSessionChange = () => {}, onSessionVerified = () => {} }) {
   if (!storage) {
     try { storage = globalThis.localStorage; } catch {}
   }
@@ -105,7 +170,13 @@ export function createAuthController({ documentRef, authAdapter, authenticatedFe
   const emailLabel = get("#auth-user-email");
   const logoutButton = get("#logout-button");
   const themeButton = get("#theme-toggle");
+  const retryButton = get("#auth-retry-button");
   let user = null;
+  let candidateUser = null;
+  let sessionGeneration = 0;
+  let verificationPromise = null;
+  let verifyingUid = null;
+  let unsubscribe = null;
   let submitting = false;
 
   const showBanner = (message = "") => {
@@ -120,7 +191,19 @@ export function createAuthController({ documentRef, authAdapter, authenticatedFe
     get(name === "login" ? "#login-error" : "#register-error").textContent = "";
     get(name === "login" ? "#login-error" : "#register-error").hidden = true;
   };
-  const applyUser = async (nextUser) => {
+  const clearPasswordFields = () => {
+    for (const selector of ["#login-password", "#register-password", "#register-confirm-password"]) {
+      const input = get(selector);
+      input.value = "";
+      input.type = "password";
+    }
+    documentRef.querySelectorAll?.("[data-password-toggle]").forEach((button) => {
+      button.textContent = "Show";
+      button.setAttribute("aria-label", "Show password");
+      button.setAttribute("aria-pressed", "false");
+    });
+  };
+  const applyVerifiedUser = async (nextUser) => {
     const previous = user;
     user = nextUser ?? null;
     gate.hidden = Boolean(user);
@@ -128,8 +211,17 @@ export function createAuthController({ documentRef, authAdapter, authenticatedFe
     emailLabel.hidden = !user;
     emailLabel.textContent = user?.email ?? "";
     logoutButton.hidden = !user;
+    retryButton.hidden = true;
+    showBanner("");
+    const workspaceNotice = get("#workspace-auth-notice");
+    if (workspaceNotice) { workspaceNotice.textContent = ""; workspaceNotice.hidden = true; }
     if ((previous?.uid ?? previous?.email ?? null) !== (user?.uid ?? user?.email ?? null)) await onSessionChange(previous, user);
   };
+  const getSessionContext = () => ({
+    generation: sessionGeneration,
+    uid: candidateUser?.uid ?? user?.uid ?? null,
+    verified: Boolean(user && candidateUser?.uid === user.uid),
+  });
   const validate = (name) => {
     const isLogin = name === "login";
     const email = get(isLogin ? "#login-email" : "#register-email").value.trim();
@@ -173,7 +265,7 @@ export function createAuthController({ documentRef, authAdapter, authenticatedFe
   logoutButton.addEventListener("click", async () => {
     logoutButton.disabled = true;
     try { await authAdapter.logout(); } catch (failure) { showBanner(failure.message || "Could not log out."); }
-    await applyUser(null);
+    await verifyAndApply(null);
     showForm("login");
     logoutButton.disabled = false;
   });
@@ -204,38 +296,106 @@ export function createAuthController({ documentRef, authAdapter, authenticatedFe
     themeButton.textContent = theme === "dark" ? "☀ Light mode" : "☾ Dark mode";
   } catch { documentRef.documentElement.dataset.theme = "light"; }
 
-  const expireSession = async () => {
-    try { await authAdapter.logout(); } catch {}
-    await applyUser(null);
-    showForm("login");
-    showBanner("Your session expired. Log in again to continue.");
-  };
-  const verifyAndApply = async (candidate) => {
-    if (!candidate || !authenticatedFetch) return applyUser(candidate);
-    try {
-      const response = await authenticatedFetch("/api/auth/me", { method: "GET" });
-      if (response.status === 503) {
-        showBanner("Authentication service is temporarily unavailable. Your session is still active; please try again shortly.");
-        return applyUser(candidate);
+  const verifyAndApply = async (nextCandidate) => {
+    const nextUid = nextCandidate?.uid ?? null;
+    const currentUid = candidateUser?.uid ?? user?.uid ?? null;
+    if (nextUid && currentUid === nextUid && (verificationPromise || verifyingUid === nextUid)) return verificationPromise;
+    if (nextUid !== currentUid) {
+      const previous = candidateUser ?? user;
+      sessionGeneration += 1;
+      authenticatedFetch?.invalidateSession?.();
+      verificationPromise = null;
+      verifyingUid = nextUid;
+      candidateUser = nextCandidate ?? null;
+      user = null;
+      gate.hidden = false;
+      workspace.hidden = true;
+      emailLabel.textContent = "";
+      emailLabel.hidden = true;
+      logoutButton.hidden = true;
+      retryButton.hidden = true;
+      clearPasswordFields();
+      await onSessionChange(previous, candidateUser);
+    } else if (!nextUid) {
+      candidateUser = null;
+      user = null;
+      verifyingUid = null;
+      gate.hidden = false;
+      workspace.hidden = true;
+      emailLabel.textContent = "";
+      emailLabel.hidden = true;
+      logoutButton.hidden = true;
+      retryButton.hidden = true;
+      return;
+    }
+    if (!candidateUser) return;
+    if (!authenticatedFetch) return applyVerifiedUser(candidateUser);
+    const candidate = candidateUser;
+    const uid = candidate.uid;
+    const generation = sessionGeneration;
+    verifyingUid = uid;
+    const pending = (async () => {
+      try {
+        const response = await authenticatedFetch("/api/auth/me", { method: "GET" });
+        if (generation !== sessionGeneration || candidateUser?.uid !== uid) return;
+        if (!response.ok) throw new AuthError(response.status, "IDENTITY_VERIFICATION_FAILED", "Could not verify this account.");
+        const identity = await response.json();
+        if (generation !== sessionGeneration || candidateUser?.uid !== uid) return;
+        if (identity?.uid !== uid) throw new AuthError(401, "UNAUTHORIZED", "The verified account did not match the signed-in account.");
+        await applyVerifiedUser({ ...candidate, uid, email: identity.email ?? null });
+        if (generation === sessionGeneration && user?.uid === uid) await onSessionVerified(user);
+      } catch (failure) {
+        if (generation !== sessionGeneration || candidateUser?.uid !== uid) return;
+        if (failure instanceof StaleAuthRequestError) return;
+        if (failure instanceof AuthError && failure.status === 401) {
+          await verifyAndApply(null);
+          showForm("login");
+          showBanner("Your session expired. Log in again to continue.");
+          return;
+        }
+        showBanner(failure instanceof AuthError && failure.code === "AUTH_UNAVAILABLE"
+          ? "Authentication service is temporarily unavailable. Your session is still active; retry verification shortly."
+          : "Could not verify your session right now. Check your connection and retry.");
+        retryButton.hidden = false;
       }
-      if (!response.ok) return applyUser(null);
-      const identity = await response.json();
-      return applyUser({ ...candidate, uid: identity.uid, email: identity.email ?? null });
-    } catch {
-      showBanner("Could not verify your session right now. Please try again shortly.");
-      return applyUser(candidate);
+    })();
+    verificationPromise = pending;
+    try { await pending; } finally {
+      if (verificationPromise === pending) verificationPromise = null;
+      if (generation === sessionGeneration && verifyingUid === uid) verifyingUid = null;
     }
   };
-  const restoreAndVerifySession = async () => verifyAndApply(await authAdapter.restoreSession());
-  const ready = Promise.resolve().then(restoreAndVerifySession).catch((failure) => {
+  const expireSession = async (failure = null, startedContext = null) => {
+    if (startedContext && (startedContext.generation !== sessionGeneration || startedContext.uid !== (candidateUser?.uid ?? user?.uid ?? null))) return;
+    try { await authAdapter.logout(); } catch {}
+    await verifyAndApply(null);
+    showForm("login");
+    showBanner(failure?.message || "Your session expired. Log in again to continue.");
+  };
+  retryButton.addEventListener("click", () => { retryButton.disabled = true; void verifyAndApply(candidateUser).finally(() => { retryButton.disabled = false; }); });
+  get("#login-submit").disabled = false;
+  get("#register-submit").disabled = false;
+  const ready = Promise.resolve().then(async () => {
+    const initialUser = authAdapter.waitForInitialAuthState
+      ? await authAdapter.waitForInitialAuthState()
+      : await authAdapter.restoreSession();
+    unsubscribe = authAdapter.onAuthStateChanged?.((nextUser) => {
+      if ((nextUser?.uid ?? null) !== (candidateUser?.uid ?? user?.uid ?? null)) void verifyAndApply(nextUser);
+    });
+    await verifyAndApply(initialUser);
+  }).catch((failure) => {
     showBanner(failure?.message || "Could not restore your session. Please log in.");
-    return applyUser(null);
+    retryButton.hidden = false;
   });
-  const unsubscribe = authAdapter.onAuthStateChanged?.((nextUser) => { void applyUser(nextUser); });
   return {
     ready,
     expireSession,
-    showServiceError: () => showBanner("Authentication service is temporarily unavailable. Your session is still active; please try again shortly."),
+    showServiceError: () => {
+      const notice = get("#workspace-auth-notice");
+      notice.textContent = "Authentication service is temporarily unavailable. Your session is still active; please retry shortly.";
+      notice.hidden = false;
+    },
+    getSessionContext,
     getUser: () => user,
     destroy: () => unsubscribe?.(),
   };

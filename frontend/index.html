@@ -29,39 +29,41 @@
       <p class="eyebrow">Welcome to BriefReady</p>
       <h1 id="auth-heading">Log in</h1>
       <p id="auth-banner" class="auth-banner" role="alert" hidden></p>
-      <form id="login-form" novalidate>
+      <button id="auth-retry-button" type="button" hidden>Retry verification</button>
+      <form id="login-form" method="post" action="#" novalidate>
         <label for="login-email">Email</label>
-        <input id="login-email" name="email" type="email" autocomplete="email" required>
+        <input id="login-email" type="email" autocomplete="email" required>
         <label for="login-password">Password</label>
         <div class="password-control">
-          <input id="login-password" name="password" type="password" autocomplete="current-password" required>
+          <input id="login-password" type="password" autocomplete="current-password" required>
           <button class="password-toggle" type="button" data-password-toggle="login-password" aria-label="Show password" aria-pressed="false">Show</button>
         </div>
         <p id="login-error" class="field-error" role="alert" hidden></p>
-        <button id="login-submit" type="submit">Log in</button>
+        <button id="login-submit" type="submit" disabled>Log in</button>
         <p class="auth-switch">New to BriefReady? <button id="show-register" class="text-button" type="button">Create an account</button></p>
       </form>
-      <form id="register-form" novalidate hidden>
+      <form id="register-form" method="post" action="#" novalidate hidden>
         <label for="register-email">Email</label>
-        <input id="register-email" name="email" type="email" autocomplete="email" required>
+        <input id="register-email" type="email" autocomplete="email" required>
         <label for="register-password">Password</label>
         <div class="password-control">
-          <input id="register-password" name="password" type="password" autocomplete="new-password" required>
+          <input id="register-password" type="password" autocomplete="new-password" required>
           <button class="password-toggle" type="button" data-password-toggle="register-password" aria-label="Show password" aria-pressed="false">Show</button>
         </div>
         <label for="register-confirm-password">Confirm password</label>
         <div class="password-control">
-          <input id="register-confirm-password" name="confirm_password" type="password" autocomplete="new-password" required>
+          <input id="register-confirm-password" type="password" autocomplete="new-password" required>
           <button class="password-toggle" type="button" data-password-toggle="register-confirm-password" aria-label="Show password" aria-pressed="false">Show</button>
         </div>
         <p id="register-error" class="field-error" role="alert" hidden></p>
-        <button id="register-submit" type="submit">Create account</button>
+        <button id="register-submit" type="submit" disabled>Create account</button>
         <p class="auth-switch">Already have an account? <button id="show-login" class="text-button" type="button">Log in</button></p>
       </form>
     </section>
   </main>
 
   <main id="workspace" hidden>
+    <p id="workspace-auth-notice" class="auth-banner" role="status" aria-live="polite" hidden></p>
     <div class="intro">
       <div>
         <h1>Client request</h1>

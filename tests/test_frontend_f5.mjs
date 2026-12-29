@@ -1,14 +1,19 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
+  AuthError,
   createAuthController,
   createAuthenticatedFetch,
   createFirebaseAuthAdapter,
   initializeFirebaseAuthAdapter,
+  StaleAuthRequestError,
 } from "../frontend/auth.js";
+import { createAnalysisController } from "../frontend/app.js";
 
 class Element {
-  constructor() {
+  constructor(tagName = "div") {
+    this.tagName = tagName.toUpperCase();
     this.value = "";
     this.textContent = "";
     this.hidden = false;
@@ -18,15 +23,20 @@ class Element {
     this.dataset = {};
     this.attributes = {};
     this.listeners = new Map();
+    this.children = [];
   }
   addEventListener(type, callback) { this.listeners.set(type, callback); }
+  append(...children) { this.children.push(...children); }
+  replaceChildren(...children) { this.children = children; }
   setAttribute(name, value) { this.attributes[name] = value; }
   dispatch(type) { this.listeners.get(type)?.({ preventDefault() {} }); }
+  focus() { this.ownerDocument.activeElement = this; }
+  querySelector(selector) { return this.children.find((child) => selector === "textarea" ? child.tagName === "TEXTAREA" : selector === "input" ? child.tagName === "INPUT" : selector === "select" ? child.tagName === "SELECT" : selector === "button" ? child.tagName === "BUTTON" : false) ?? null; }
 }
 
 const ids = [
   "#auth-gate", "#workspace", "#login-form", "#register-form", "#auth-banner", "#auth-heading",
-  "#auth-user-email", "#logout-button", "#theme-toggle", "#login-email", "#login-password",
+  "#auth-retry-button", "#workspace-auth-notice", "#auth-user-email", "#logout-button", "#theme-toggle", "#login-email", "#login-password",
   "#register-email", "#register-password", "#register-confirm-password", "#login-error", "#register-error",
   "#login-submit", "#register-submit", "#show-login", "#show-register",
 ];
@@ -62,6 +72,51 @@ function adapter(overrides = {}) {
     getIdToken: async () => null,
     ...overrides,
   };
+}
+
+const appSelectors = [
+  "#request-form", "#controls", "#message", "#count", "#original", "#error", "#loading", "#loading-progress", "#analysis", "#clear-button", "#analysis-note", "#analysis-mode", "#unresponsive-notice", "#restart-ai-button", "#project-type",
+  "#confirmed-list", '[data-empty="confirmed"]', "#confirmed-count", "#confirmed-label", "#unclear-list", '[data-empty="unclear"]', "#unclear-count", "#unclear-label", "#missing-list", '[data-empty="missing"]', "#missing-count", "#missing-label",
+  "#editable-brief", "#brief-status", "#brief-title", "#brief-loading", "#brief-error", "#brief-original-analysis", "#brief-confirmed-list", "#brief-unclear-list", "#brief-missing-list", "#add-confirmed-item", "#add-unclear-item", "#add-missing-item", "#save-brief-button", "#reset-brief-button",
+  "#questions-total-count", "#questions-selected-count", "#questions-hint", "#questions-loading", "#questions-error", "#questions-empty", "#questions-outdated", "#questions-list", "#generate-questions-button", "#add-question-button",
+];
+
+const sampleAnalysis = {
+  original_text: "Build the bakery site.", analysis_mode: "fallback", project_type: "Bakery site",
+  confirmed: [{ requirement: "Show a menu", evidence: "Build the bakery site.", reason: null }],
+  unclear: [{ requirement: "Budget", evidence: "Budget remains open.", reason: "Range not stated." }],
+  missing: [{ requirement: "Launch date", evidence: null, reason: "Date not stated." }],
+};
+
+function createAnalysisHarness({ sessionStorageRef = null, getSessionContext = null, fetchImpl: providedFetchImpl = null } = {}) {
+  const elements = new Map(appSelectors.map((selector) => [selector, new Element()]));
+  const documentRef = {
+    body: new Element("body"), activeElement: null,
+    querySelector: (selector) => elements.get(selector) ?? null,
+    createElement: (tagName) => { const node = new Element(tagName); node.ownerDocument = documentRef; return node; },
+  };
+  documentRef.activeElement = documentRef.body;
+  for (const element of elements.values()) element.ownerDocument = documentRef;
+  elements.get("#request-form").querySelector = () => new Element("button");
+  const createBrief = (data) => ({
+    project_title: data.project_type,
+    original_analysis: structuredClone(data),
+    requirements: ["confirmed", "unclear", "missing"].flatMap((category) => data[category].map((item, index) => ({
+      id: `${category}-${index}`, requirement: item.requirement, category, source: data.analysis_mode,
+      original_requirement_id: `${category}-${index}`, evidence: item.evidence ?? null, reason: item.reason ?? null,
+    }))),
+  });
+  const controller = createAnalysisController({
+    documentRef,
+    sessionStorageRef,
+    getSessionContext: getSessionContext ?? undefined,
+    fetchImpl: providedFetchImpl ?? (async (_url, options = {}) => {
+      const body = JSON.parse(options.body ?? "{}");
+      const brief = body.requirements ? body : createBrief(body);
+      return { ok: true, status: 200, json: async () => brief };
+    }),
+  });
+  return { controller, elements };
 }
 
 test("registration validates fields and completes account creation", async () => {
@@ -154,10 +209,15 @@ test("logout clears private state through the session-change hook and refresh re
   await auth2.ready;
   assert.equal(second.elements.get("#workspace").hidden, false);
   assert.equal(second.elements.get("#auth-user-email").textContent, "user@example.com");
+  second.elements.get("#login-password").value = "secret-value";
+  second.passwordToggles[0].dispatch("click");
   second.elements.get("#logout-button").dispatch("click");
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(second.elements.get("#workspace").hidden, true);
   assert.equal(second.elements.get("#auth-gate").hidden, false);
+  assert.equal(second.elements.get("#login-password").value, "");
+  assert.equal(second.elements.get("#login-password").type, "password");
+  assert.equal(second.passwordToggles[0].attributes["aria-pressed"], "false");
 });
 
 test("authenticated fetch adds bearer tokens and expires sessions on unauthorized responses", async () => {
@@ -167,7 +227,7 @@ test("authenticated fetch adds bearer tokens and expires sessions on unauthorize
     captured = options;
     return { status: 401 };
   }, adapter({ getIdToken: async () => "test-id-token" }), async () => { expired += 1; });
-  await authFetch("/api/brief/validate", { method: "POST", headers: { "Content-Type": "application/json" } });
+  await assert.rejects(authFetch("/api/brief/validate", { method: "POST", headers: { "Content-Type": "application/json" } }), AuthError);
   assert.equal(captured.headers.get("Authorization"), "Bearer test-id-token");
   assert.equal(expired, 1);
 });
@@ -231,29 +291,80 @@ test("TOKEN_EXPIRED has one retry maximum and expires after a second 401", async
     calls += 1;
     return httpResponse(401, { error: "Session expired.", code: "TOKEN_EXPIRED" });
   }, adapter({ getIdToken: async (force = false) => { if (force) forcedRefreshes += 1; return "token"; } }), async () => { expired += 1; });
-  const result = await authFetch("/api/questions/config");
-  assert.equal(result.status, 401);
+  await assert.rejects(authFetch("/api/questions/config"), (error) => error instanceof AuthError && error.code === "TOKEN_EXPIRED");
   assert.equal(calls, 2);
   assert.equal(forcedRefreshes, 1);
   assert.equal(expired, 1);
 });
 
-test("AUTH_UNAVAILABLE shows a temporary message and keeps the restored user signed in", async () => {
+test("account switching during token refresh discards the request before retry", async () => {
+  let context = { generation: 3, uid: "account-a" };
+  let finishRefresh;
+  let requestCalls = 0;
+  let signouts = 0;
+  const authFetch = createAuthenticatedFetch(async () => {
+    requestCalls += 1;
+    return httpResponse(401, { error: "Session expired.", code: "TOKEN_EXPIRED" });
+  }, adapter({ getIdToken: (force = false) => force
+    ? new Promise((resolve) => { finishRefresh = () => resolve("account-a-refreshed"); })
+    : Promise.resolve("account-a-token") }), async () => { signouts += 1; }, () => {}, () => context);
+  const pending = authFetch("/api/brief/validate", { method: "POST" });
+  while (!finishRefresh) await new Promise((resolve) => setTimeout(resolve, 0));
+  context = { generation: 4, uid: "account-b" };
+  finishRefresh();
+  await assert.rejects(pending, StaleAuthRequestError);
+  assert.equal(requestCalls, 1);
+  assert.equal(signouts, 0);
+});
+
+test("stale 401 responses cannot sign out a newer account", async () => {
+  let context = { generation: 8, uid: "account-a" };
+  let finishRequest;
+  let signouts = 0;
+  const authFetch = createAuthenticatedFetch(() => new Promise((resolve) => { finishRequest = () => resolve(httpResponse(401, { error: "Authentication required.", code: "UNAUTHORIZED" })); }), adapter({ getIdToken: async () => "account-a-token" }), async () => { signouts += 1; }, () => {}, () => context);
+  const pending = authFetch("/api/questions/config");
+  while (!finishRequest) await new Promise((resolve) => setTimeout(resolve, 0));
+  context = { generation: 9, uid: "account-b" };
+  finishRequest();
+  await assert.rejects(pending, StaleAuthRequestError);
+  assert.equal(signouts, 0);
+});
+
+test("temporary token refresh network failures preserve the session", async () => {
+  let signouts = 0;
+  let requests = 0;
+  const authFetch = createAuthenticatedFetch(async () => {
+    requests += 1;
+    return httpResponse(401, { error: "Session expired.", code: "TOKEN_EXPIRED" });
+  }, adapter({ getIdToken: async (force = false) => {
+    if (force) throw new Error("network offline");
+    return "old-token";
+  } }), async () => { signouts += 1; });
+  await assert.rejects(authFetch("/api/analysis-config"), (failure) => failure instanceof AuthError && failure.code === "TOKEN_REFRESH_UNAVAILABLE");
+  assert.equal(requests, 1);
+  assert.equal(signouts, 0);
+});
+
+test("AUTH_UNAVAILABLE shows a temporary workspace message and keeps the signed-in user", async () => {
   const dom = createDom();
   let expired = 0;
   const user = { uid: "u503", email: "still-signed-in@example.com" };
   const authAdapter = adapter({ restoreSession: async () => user, getIdToken: async () => "valid-token" });
   let controller;
+  let requestCount = 0;
   const authFetch = createAuthenticatedFetch(async (url, options) => {
-    assert.equal(url, "/api/auth/me");
+    requestCount += 1;
     assert.equal(options.headers.get("Authorization"), "Bearer valid-token");
+    if (url === "/api/auth/me") return httpResponse(200, { uid: "u503", email: user.email });
     return httpResponse(503, { error: "Authentication service unavailable.", code: "AUTH_UNAVAILABLE" });
   }, authAdapter, async () => { expired += 1; }, () => controller?.showServiceError());
   controller = createAuthController({ documentRef: dom.documentRef, authAdapter, authenticatedFetch: authFetch, storage: dom.storage, matchMedia: dom.matchMedia });
   await controller.ready;
+  await assert.rejects(authFetch("/api/brief/create", { method: "POST" }), (failure) => failure instanceof AuthError && failure.code === "AUTH_UNAVAILABLE");
   assert.equal(controller.getUser().uid, "u503");
   assert.equal(dom.elements.get("#workspace").hidden, false);
-  assert.match(dom.elements.get("#auth-banner").textContent, /temporarily unavailable/);
+  assert.match(dom.elements.get("#workspace-auth-notice").textContent, /temporarily unavailable/);
+  assert.equal(requestCount, 2);
   assert.equal(expired, 0);
 });
 
@@ -274,6 +385,28 @@ test("auth identity accepts a null email without hiding the authenticated worksp
   assert.equal(controller.getUser().email, null);
   assert.equal(dom.elements.get("#auth-user-email").textContent, "");
   assert.equal(dom.elements.get("#workspace").hidden, false);
+});
+
+test("temporary identity verification failure keeps the gate closed and Retry can verify again", async () => {
+  const dom = createDom();
+  let attempts = 0;
+  const user = { uid: "retry-user", email: "retry@example.com" };
+  const authAdapter = adapter({ restoreSession: async () => user, getIdToken: async () => "token" });
+  const authFetch = createAuthenticatedFetch(async () => {
+    attempts += 1;
+    return attempts === 1
+      ? httpResponse(503, { error: "Authentication service unavailable.", code: "AUTH_UNAVAILABLE" })
+      : httpResponse(200, { uid: user.uid, email: user.email });
+  }, authAdapter);
+  const controller = createAuthController({ documentRef: dom.documentRef, authAdapter, authenticatedFetch: authFetch, storage: dom.storage, matchMedia: dom.matchMedia });
+  await controller.ready;
+  assert.equal(dom.elements.get("#workspace").hidden, true);
+  assert.equal(dom.elements.get("#auth-retry-button").hidden, false);
+  dom.elements.get("#auth-retry-button").dispatch("click");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(attempts, 2);
+  assert.equal(dom.elements.get("#workspace").hidden, false);
+  assert.equal(controller.getUser().uid, user.uid);
 });
 
 test("theme follows system preference and saves explicit user selection", () => {
@@ -306,4 +439,134 @@ test("Firebase adapter accepts shared config plumbing without storing ID tokens"
   assert.equal((await firebaseAuth.getIdToken()), "firebase-token");
   assert.equal((await firebaseAuth.restoreSession()).email, "a@example.com");
   assert.equal(createFirebaseAuthAdapter({ auth: authObject, api }).getIdToken instanceof Function, true);
+});
+
+test("credential forms are safe before JavaScript initializes", () => {
+  const html = readFileSync(new URL("../frontend/index.html", import.meta.url), "utf8");
+  for (const formId of ["login-form", "register-form"]) {
+    const form = html.match(new RegExp(`<form id="${formId}"([^>]*)>`))?.[1] ?? "";
+    assert.match(form, /method="post"/);
+    assert.match(form, /action="#"/);
+  }
+  for (const id of ["login-email", "login-password", "register-email", "register-password", "register-confirm-password"]) {
+    const input = html.match(new RegExp(`<input id="${id}"([^>]*)>`))?.[1] ?? "";
+    assert.doesNotMatch(input, /\bname=/);
+  }
+  assert.match(html, /id="login-submit"[^>]*disabled/);
+  assert.match(html, /id="register-submit"[^>]*disabled/);
+  assert.doesNotMatch(html, /onsubmit=/);
+});
+
+test("identity verification waits for the first Firebase state and discards delayed prior-account identity", async () => {
+  const dom = createDom();
+  const accountA = { uid: "account-a", email: "a@example.com" };
+  const accountB = { uid: "account-b", email: "b@example.com" };
+  let authStateChanged;
+  let resolveA;
+  const authAdapter = adapter({
+    waitForInitialAuthState: async () => accountA,
+    onAuthStateChanged: (callback) => { authStateChanged = callback; return () => {}; },
+  });
+  let controller;
+  const authFetch = async (_url) => {
+    const uid = controller.getSessionContext().uid;
+    if (uid === accountA.uid) return new Promise((resolve) => { resolveA = () => resolve(httpResponse(200, { uid: accountA.uid, email: accountA.email })); });
+    return httpResponse(200, { uid: accountB.uid, email: accountB.email });
+  };
+  controller = createAuthController({ documentRef: dom.documentRef, authAdapter, authenticatedFetch: authFetch, storage: dom.storage, matchMedia: dom.matchMedia });
+  while (!resolveA) await new Promise((resolve) => setTimeout(resolve, 0));
+  authStateChanged(accountB);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  resolveA();
+  await controller.ready;
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(controller.getSessionContext().uid, accountB.uid);
+  assert.equal(controller.getUser().email, accountB.email);
+});
+
+test("Restart AI drafts restore only for the backend-verified matching uid", () => {
+  const values = new Map();
+  const storage = { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => values.set(key, value), removeItem: (key) => values.delete(key) };
+  let session = { generation: 2, uid: "user-a", verified: true };
+  const first = createAnalysisHarness({ sessionStorageRef: storage, getSessionContext: () => session });
+  first.elements.get("#message").value = "Private request for A";
+  first.elements.get("#restart-ai-button").dispatch("click");
+  const saved = JSON.parse(values.get("briefready_pending_request"));
+  assert.equal(saved.uid, "user-a");
+
+  const sameAccount = createAnalysisHarness({ sessionStorageRef: storage, getSessionContext: () => session });
+  assert.equal(sameAccount.controller.restoreRestartDraft("user-a"), true);
+  assert.equal(sameAccount.elements.get("#message").value, "Private request for A");
+  values.set("briefready_pending_request", JSON.stringify(saved));
+  session = { generation: 3, uid: "user-b", verified: true };
+  const otherAccount = createAnalysisHarness({ sessionStorageRef: storage, getSessionContext: () => session });
+  assert.equal(otherAccount.controller.restoreRestartDraft("user-b"), false);
+  assert.equal(values.has("briefready_pending_request"), false);
+});
+
+test("Clear removes rendered private analysis, brief, questions, and pending draft", async () => {
+  const values = new Map([["briefready_pending_request", "unused"]]);
+  const storage = { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => values.set(key, value), removeItem: (key) => values.delete(key) };
+  const app = createAnalysisHarness({ sessionStorageRef: storage, getSessionContext: () => ({ generation: 1, uid: "user-a", verified: true }) });
+  app.controller.renderAnalysis(sampleAnalysis);
+  for (let attempt = 0; attempt < 5; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+  app.elements.get("#save-brief-button").dispatch("click");
+  for (let attempt = 0; attempt < 3; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+  app.elements.get("#add-question-button").dispatch("click");
+  assert.equal(app.elements.get("#questions-list").children.length, 1);
+  app.elements.get("#message").value = "Private client request";
+  app.controller.clear();
+  assert.equal(app.elements.get("#message").value, "");
+  assert.equal(app.elements.get("#original").textContent, "");
+  assert.equal(app.elements.get("#project-type").textContent, "");
+  assert.equal(app.elements.get("#confirmed-list").children.length, 0);
+  assert.equal(app.elements.get("#unclear-list").children.length, 0);
+  assert.equal(app.elements.get("#missing-list").children.length, 0);
+  assert.equal(app.elements.get("#brief-original-analysis").textContent, "");
+  assert.equal(app.elements.get("#brief-confirmed-list").children.length, 0);
+  assert.equal(app.elements.get("#questions-list").children.length, 0);
+  assert.deepEqual(app.controller.getClarificationQuestions(), []);
+  assert.equal(values.has("briefready_pending_request"), false);
+});
+
+test("authentication failures in F2 and F4 do not trigger fallback API traffic", async () => {
+  const f2Calls = [];
+  const f2Fetch = createAuthenticatedFetch(async (url) => {
+    f2Calls.push(url);
+    return httpResponse(503, { error: "Authentication service unavailable.", code: "AUTH_UNAVAILABLE" });
+  }, adapter({ getIdToken: async () => "token" }));
+  const f2 = createAnalysisHarness({ fetchImpl: f2Fetch });
+  await f2.controller.submit("A bakery project request.");
+  assert.deepEqual(f2Calls, ["/api/analysis-config"]);
+  assert.match(f2.elements.get("#error").textContent, /Authentication service unavailable/);
+
+  const f4Calls = [];
+  const baseFetch = async (url, options = {}) => {
+    f4Calls.push(url);
+    if (url === "/api/brief/create") {
+      const body = JSON.parse(options.body);
+      const brief = {
+        project_title: body.project_type,
+        original_analysis: body,
+        requirements: ["confirmed", "unclear", "missing"].flatMap((category) => body[category].map((item, index) => ({
+          id: `${category}-${index}`, requirement: item.requirement, category, source: body.analysis_mode,
+          original_requirement_id: `${category}-${index}`, evidence: item.evidence ?? null, reason: item.reason ?? null,
+        }))),
+      };
+      return { ok: true, status: 200, json: async () => brief };
+    }
+    if (url === "/api/brief/validate") return { ok: true, status: 200, json: async () => JSON.parse(options.body) };
+    if (url === "/api/questions/config") return httpResponse(503, { error: "Authentication service unavailable.", code: "AUTH_UNAVAILABLE" });
+    return httpResponse(200, {});
+  };
+  const f4Fetch = createAuthenticatedFetch(baseFetch, adapter({ getIdToken: async () => "token" }));
+  const f4 = createAnalysisHarness({ fetchImpl: f4Fetch });
+  f4.controller.renderAnalysis(sampleAnalysis);
+  for (let attempt = 0; attempt < 3; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+  f4.elements.get("#save-brief-button").dispatch("click");
+  for (let attempt = 0; attempt < 3; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+  f4.elements.get("#generate-questions-button").dispatch("click");
+  for (let attempt = 0; attempt < 3; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(f4Calls.filter((url) => url === "/api/questions/fallback").length, 0);
+  assert.match(f4.elements.get("#questions-error").textContent, /Authentication service unavailable/);
 });

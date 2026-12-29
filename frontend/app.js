@@ -1,4 +1,4 @@
-import { createAuthenticatedFetch, createAuthController, createLiveFirebaseAuthAdapter, createUnconfiguredAuthAdapter } from "./auth.js";
+import { AuthError, StaleAuthRequestError, createAuthenticatedFetch, createAuthController, createLiveFirebaseAuthAdapter, createUnconfiguredAuthAdapter } from "./auth.js";
 
 export const WEBLLM_CDN = "https://cdn.jsdelivr.net/npm/@mlc-ai/web-llm@0.2.89/+esm";
 export const MODEL_ID = "Qwen2.5-3B-Instruct-q4f16_1-MLC";
@@ -57,6 +57,7 @@ export function createAnalysisController({
   safeInputTokens = SAFE_MODEL_INPUT_TOKENS,
   windowRef = globalThis.window,
   sessionStorageRef = globalThis.sessionStorage,
+  getSessionContext = null,
 }) {
   const timeout = { ...DEFAULT_TIMEOUTS, ...timeoutOverrides };
   const get = (selector) => documentRef.querySelector(selector);
@@ -90,7 +91,13 @@ export function createAnalysisController({
   const clearButton = get("#clear-button");
   const unresponsiveNotice = get("#unresponsive-notice");
   const restartButton = get("#restart-ai-button");
+  const hasSessionContextProvider = typeof getSessionContext === "function";
+  const currentSessionContext = getSessionContext ?? (() => null);
   const pendingRequestKey = "briefready_pending_request";
+  if (!hasSessionContextProvider && sessionStorageRef) {
+    const legacyDraft = sessionStorageRef.getItem(pendingRequestKey);
+    if (legacyDraft !== null) { message.value = legacyDraft; sessionStorageRef.removeItem(pendingRequestKey); }
+  }
 
   let configPromise = null;
   let engineInitialization = null;
@@ -123,18 +130,28 @@ export function createAnalysisController({
     if (unresponsiveNotice) unresponsiveNotice.hidden = false;
   }
 
-  if (sessionStorageRef) {
-    const pendingRequest = sessionStorageRef.getItem(pendingRequestKey);
-    if (pendingRequest !== null) {
-      message.value = pendingRequest;
-      sessionStorageRef.removeItem(pendingRequestKey);
-      updateCount();
-    }
-  }
   restartButton?.addEventListener("click", () => {
-    if (sessionStorageRef) sessionStorageRef.setItem(pendingRequestKey, message.value);
+    const session = currentSessionContext();
+    if (sessionStorageRef && hasSessionContextProvider && session?.verified && session.uid) {
+      sessionStorageRef.setItem(pendingRequestKey, JSON.stringify({ uid: session.uid, request_text: message.value }));
+    } else if (sessionStorageRef && !hasSessionContextProvider) sessionStorageRef.setItem(pendingRequestKey, message.value);
     windowRef?.location?.reload();
   });
+
+  function restoreRestartDraft(uid) {
+    if (!sessionStorageRef) return false;
+    const saved = sessionStorageRef.getItem(pendingRequestKey);
+    if (!saved) return false;
+    sessionStorageRef.removeItem(pendingRequestKey);
+    try {
+      const draft = JSON.parse(saved);
+      const session = currentSessionContext();
+      if (draft?.uid !== uid || session?.uid !== uid || !session?.verified || typeof draft.request_text !== "string") return false;
+      message.value = draft.request_text;
+      updateCount();
+      return true;
+    } catch { return false; }
+  }
 
   function updateCount() {
     count.textContent = `${message.value.length.toLocaleString("en-US")} / 10,000`;
@@ -143,6 +160,18 @@ export function createAnalysisController({
   function clearResponse() {
     original.textContent = "";
     error.textContent = "";
+    if (get("#project-type")) get("#project-type").textContent = "";
+    if (get("#analysis-mode")) get("#analysis-mode").textContent = "";
+    for (const category of ["confirmed", "unclear", "missing"]) {
+      const list = get(`#${category}-list`);
+      if (list) list.replaceChildren();
+      const count = get(`#${category}-count`);
+      if (count) count.textContent = "0";
+      const label = get(`#${category}-label`);
+      if (label) label.textContent = "items";
+      const empty = get(`[data-empty="${category}"]`);
+      if (empty) empty.hidden = false;
+    }
     analysis.hidden = true;
     const note = get("#analysis-note");
     if (note) {
@@ -553,6 +582,7 @@ export function createAnalysisController({
         results = await requestAiQuestions(brief, unresolved, config, task, requestToken, fingerprint);
       } catch (aiFailure) {
         if (!task.isCurrent()) return;
+        if (aiFailure instanceof AuthError || aiFailure instanceof StaleAuthRequestError) throw aiFailure;
         results = await requestFallbackQuestions(brief, task, new Set(unresolved.map((item) => item.id)));
       }
       if (!task.isCurrent() || !results) return;
@@ -950,7 +980,12 @@ export function createAnalysisController({
       } catch {
         throw new ApiError(response.status, "The server returned an invalid response.");
       }
-      if (!response.ok) throw new ApiError(response.status, data?.error || `Request failed (${response.status}).`);
+      if (!response.ok) {
+        if (response.status === 401 || ["UNAUTHORIZED", "TOKEN_EXPIRED", "AUTH_UNAVAILABLE"].includes(data?.code)) {
+          throw new AuthError(response.status, data?.code, data?.error);
+        }
+        throw new ApiError(response.status, data?.error || `Request failed (${response.status}).`);
+      }
       return data;
     } catch (failure) {
       if (task.controller.signal.aborted && !timedOut) throw failure;
@@ -1352,6 +1387,10 @@ export function createAnalysisController({
       if (validated) await renderAnalysis(validated);
     } catch (failure) {
       if (!isCurrent(task)) return;
+      if (failure instanceof AuthError || failure instanceof StaleAuthRequestError) {
+        if (failure instanceof AuthError) error.textContent = failure.message;
+        return;
+      }
       if (engineUnresponsive) fallbackNote = "The AI engine became unresponsive. Rule-based fallback results are being used.";
       else if (failure instanceof TimeoutError) fallbackNote = failure.message;
       else if (failure instanceof ValidationRejectionError || failure instanceof MalformedOutputError) fallbackNote = failure.message;
@@ -1373,12 +1412,13 @@ export function createAnalysisController({
     requestToken += 1;
     const staleTask = activeTask;
     activeTask = null;
-    if (staleTask) {
-      staleTask.controller.abort();
-      void safelyInterrupt(engine);
-      if (engineInitialization) engineInitialization.cancelled = true;
-      configPromise = null;
-    }
+    staleTask?.controller.abort();
+    void safelyInterrupt(engine);
+    if (engineInitialization) engineInitialization.cancelled = true;
+    configPromise = null;
+    try {
+      sessionStorageRef?.removeItem(pendingRequestKey);
+    } catch {}
     message.value = "";
     updateCount();
     clearResponse();
@@ -1466,6 +1506,7 @@ export function createAnalysisController({
     clear,
     submit,
     renderAnalysis,
+    restoreRestartDraft,
     getBriefState: () => copyBriefState(briefState),
     getClarificationQuestions: () => copyBriefState(clarificationQuestions),
     getEngineState: () => ({ engine, engineInitialization, activeGenerationPromise }),
@@ -1485,15 +1526,22 @@ if (typeof document !== "undefined") {
     const authenticatedFetch = createAuthenticatedFetch(
       (...args) => fetch(...args),
       authAdapter,
-      () => authController?.expireSession(),
+      (failure, context) => authController?.expireSession(failure, context),
       () => authController?.showServiceError(),
     );
-    analysisController = createAnalysisController({ documentRef: document, fetchImpl: authenticatedFetch });
+    analysisController = createAnalysisController({
+      documentRef: document,
+      fetchImpl: authenticatedFetch,
+      getSessionContext: () => authController?.getSessionContext(),
+    });
     authController = createAuthController({
       documentRef: document,
       authAdapter,
       authenticatedFetch,
-      onSessionChange: () => analysisController?.clear(),
+      onSessionChange: (previous, next) => {
+        if (previous?.uid && previous.uid !== next?.uid) analysisController?.clear();
+      },
+      onSessionVerified: (user) => { analysisController?.restoreRestartDraft(user.uid); },
     });
   })();
 }
