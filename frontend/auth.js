@@ -108,40 +108,48 @@ export function createAuthenticatedFetch(fetchImpl, authAdapter, onUnauthorized 
       if (token) headers.set("Authorization", `Bearer ${token}`);
       return fetchImpl(url, { ...options, headers, signal: controller.signal });
     };
+    const assertCurrentSession = () => {
+      if (!contextIsCurrent(started)) {
+        controller.abort();
+        throw new StaleAuthRequestError();
+      }
+    };
     try {
       let token;
+      assertCurrentSession();
       try { token = await authAdapter?.getIdToken?.(); } catch (failure) {
-        if (!contextIsCurrent(started)) throw new StaleAuthRequestError();
+        assertCurrentSession();
         throw new AuthError(0, "TOKEN_ACQUISITION_UNAVAILABLE", failure?.message || "Your sign-in token is temporarily unavailable. Please retry.");
       }
-      if (!contextIsCurrent(started)) throw new StaleAuthRequestError();
+      assertCurrentSession();
       if (requireSessionContext && !token) {
         const failure = new AuthError(401, "UNAUTHORIZED", "A valid sign-in token is required for this request.");
         await onUnauthorized(failure, started);
         throw failure;
       }
       let response = await request(token);
-      if (!contextIsCurrent(started)) throw new StaleAuthRequestError();
+      assertCurrentSession();
       if (response.status === 401) {
         const payload = await responseError(response);
-        if (!contextIsCurrent(started)) throw new StaleAuthRequestError();
+        assertCurrentSession();
         if (payload.code === "TOKEN_EXPIRED") {
           let refreshedToken;
+          assertCurrentSession();
           try { refreshedToken = await authAdapter?.getIdToken?.(true); } catch (failure) {
-            if (!contextIsCurrent(started)) throw new StaleAuthRequestError();
+            assertCurrentSession();
             throw new AuthError(0, "TOKEN_ACQUISITION_UNAVAILABLE", failure?.message || "Your sign-in token is temporarily unavailable. Please retry.");
           }
-          if (!contextIsCurrent(started)) throw new StaleAuthRequestError();
+          assertCurrentSession();
           if (!refreshedToken) {
             await onUnauthorized(new AuthError(401, "UNAUTHORIZED", "Your session expired. Log in again."), started);
             throw new AuthError(401, "UNAUTHORIZED", "Your session expired. Log in again.");
           }
           response = await request(refreshedToken);
-          if (!contextIsCurrent(started)) throw new StaleAuthRequestError();
+          assertCurrentSession();
         }
         if (response.status === 401) {
           const finalPayload = await responseError(response);
-          if (!contextIsCurrent(started)) throw new StaleAuthRequestError();
+          assertCurrentSession();
           const authFailure = new AuthError(401, finalPayload.code || payload.code || "UNAUTHORIZED", finalPayload.error);
           await onUnauthorized(authFailure, started);
           throw authFailure;
@@ -149,7 +157,7 @@ export function createAuthenticatedFetch(fetchImpl, authAdapter, onUnauthorized 
       }
       if (response.status === 503) {
         const payload = await responseError(response);
-        if (!contextIsCurrent(started)) throw new StaleAuthRequestError();
+        assertCurrentSession();
         if (payload.code === "AUTH_UNAVAILABLE") {
           const authFailure = new AuthError(503, payload.code, payload.error);
           await onServiceUnavailable(authFailure, started);

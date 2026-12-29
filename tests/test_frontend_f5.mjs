@@ -388,6 +388,39 @@ test("production application bootstrap fails closed and will not replay account 
   await assert.rejects(emptyRuntime.authenticatedFetch("/api/auth/me"), (failure) => failure instanceof AuthError && failure.code === "UNAUTHORIZED");
 });
 
+test("production bootstrap discards a token acquired after the Firebase uid changes", async () => {
+  let currentUser = { uid: "account-a", email: "a@example.com" };
+  let tokenCalls = 0;
+  let finishTokenAcquisition;
+  let signouts = 0;
+  const fetches = [];
+  const authAdapter = adapter({
+    waitForInitialAuthState: async () => currentUser,
+    getCurrentUser: () => currentUser,
+    logout: async () => { signouts += 1; },
+    getIdToken: () => {
+      tokenCalls += 1;
+      if (tokenCalls === 1) return Promise.resolve("account-a-session-token");
+      return new Promise((resolve) => { finishTokenAcquisition = () => resolve("account-b-token"); });
+    },
+  });
+  const { documentRef } = createProductionDocument();
+  const runtime = bootstrapApplication({ documentRef, authAdapter, fetchImpl: async (url, options) => {
+    fetches.push({ url, authorization: options.headers.get("Authorization") });
+    if (url === "/api/auth/me") return httpResponse(200, { uid: currentUser.uid, email: currentUser.email });
+    return httpResponse(200, {});
+  } });
+  await runtime.authController.ready;
+  const pending = runtime.authenticatedFetch("/api/brief/validate", { method: "POST" });
+  while (!finishTokenAcquisition) await new Promise((resolve) => setTimeout(resolve, 0));
+  currentUser = { uid: "account-b", email: "b@example.com" };
+  finishTokenAcquisition();
+  await assert.rejects(pending, StaleAuthRequestError);
+  assert.equal(fetches.filter(({ url }) => url === "/api/brief/validate").length, 0);
+  assert.deepEqual(fetches.map(({ authorization }) => authorization), ["Bearer account-a-session-token"]);
+  assert.equal(signouts, 0);
+});
+
 test("production application bootstrap ignores a late 401 after switching accounts", async () => {
   let currentUser = { uid: "account-a" };
   let finishRequest;
