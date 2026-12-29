@@ -8,16 +8,60 @@
   <script type="module" src="app.js"></script>
 </head>
 <body>
-  <header class="brand">
+  <header class="site-nav">
+    <div class="brand">
     <svg width="34" height="34" viewBox="0 0 34 34" aria-hidden="true">
       <rect x="2" y="6" width="23" height="27" rx="5" fill="#79d5bb"/>
       <rect x="8" y="1" width="24" height="27" rx="5" fill="#006d60"/>
       <path d="M14 9h12M14 14h7m-7 5 3 3 6-6" stroke="white" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
     </svg>
     BriefReady
+    </div>
+    <nav class="nav-actions" aria-label="Account and display settings">
+      <span id="auth-user-email" class="auth-user-email" hidden></span>
+      <button id="logout-button" type="button" hidden>Log out</button>
+      <button id="theme-toggle" type="button" aria-label="Switch to dark mode" aria-pressed="false">☾ Dark mode</button>
+    </nav>
   </header>
 
-  <main>
+  <main id="auth-gate" class="auth-gate" aria-labelledby="auth-heading">
+    <section class="auth-card">
+      <p class="eyebrow">Welcome to BriefReady</p>
+      <h1 id="auth-heading">Log in</h1>
+      <p id="auth-banner" class="auth-banner" role="alert" hidden></p>
+      <form id="login-form" novalidate>
+        <label for="login-email">Email</label>
+        <input id="login-email" name="email" type="email" autocomplete="email" required>
+        <label for="login-password">Password</label>
+        <div class="password-control">
+          <input id="login-password" name="password" type="password" autocomplete="current-password" required>
+          <button class="password-toggle" type="button" data-password-toggle="login-password" aria-label="Show password" aria-pressed="false">Show</button>
+        </div>
+        <p id="login-error" class="field-error" role="alert" hidden></p>
+        <button id="login-submit" type="submit">Log in</button>
+        <p class="auth-switch">New to BriefReady? <button id="show-register" class="text-button" type="button">Create an account</button></p>
+      </form>
+      <form id="register-form" novalidate hidden>
+        <label for="register-email">Email</label>
+        <input id="register-email" name="email" type="email" autocomplete="email" required>
+        <label for="register-password">Password</label>
+        <div class="password-control">
+          <input id="register-password" name="password" type="password" autocomplete="new-password" required>
+          <button class="password-toggle" type="button" data-password-toggle="register-password" aria-label="Show password" aria-pressed="false">Show</button>
+        </div>
+        <label for="register-confirm-password">Confirm password</label>
+        <div class="password-control">
+          <input id="register-confirm-password" name="confirm_password" type="password" autocomplete="new-password" required>
+          <button class="password-toggle" type="button" data-password-toggle="register-confirm-password" aria-label="Show password" aria-pressed="false">Show</button>
+        </div>
+        <p id="register-error" class="field-error" role="alert" hidden></p>
+        <button id="register-submit" type="submit">Create account</button>
+        <p class="auth-switch">Already have an account? <button id="show-login" class="text-button" type="button">Log in</button></p>
+      </form>
+    </section>
+  </main>
+
+  <main id="workspace" hidden>
     <div class="intro">
       <div>
         <h1>Client request</h1>
