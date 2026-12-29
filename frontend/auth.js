@@ -414,19 +414,26 @@ export function createAuthController({ documentRef, authAdapter, authenticatedFe
     const candidate = candidateUser;
     const uid = candidate.uid;
     const generation = sessionGeneration;
+    const firebaseUser = readFirebaseUser();
+    const identityIsCurrent = () => generation === sessionGeneration
+      && candidateUser === candidate
+      && candidateUser?.uid === uid
+      && (!hasCurrentUserGetter || (firebaseUser === candidate && firebaseUser?.uid === uid && readFirebaseUser() === firebaseUser));
+    if (!identityIsCurrent()) return;
     verifyingUid = uid;
     const pending = (async () => {
       try {
         const response = await authenticatedFetch("/api/auth/me", { method: "GET" });
-        if (generation !== sessionGeneration || candidateUser?.uid !== uid) return;
+        if (!identityIsCurrent()) return;
         if (!response.ok) throw new AuthError(response.status, "IDENTITY_VERIFICATION_FAILED", "Could not verify this account.");
         const identity = await response.json();
-        if (generation !== sessionGeneration || candidateUser?.uid !== uid) return;
+        if (!identityIsCurrent()) return;
         if (identity?.uid !== uid) throw new AuthError(401, "UNAUTHORIZED", "The verified account did not match the signed-in account.");
         await applyVerifiedUser({ ...candidate, uid, email: identity.email ?? null });
-        if (generation === sessionGeneration && user?.uid === uid) await onSessionVerified(user);
+        if (!identityIsCurrent() || user?.uid !== uid) return;
+        await onSessionVerified(user);
       } catch (failure) {
-        if (generation !== sessionGeneration || candidateUser?.uid !== uid) return;
+        if (!identityIsCurrent()) return;
         if (failure instanceof StaleAuthRequestError) return;
         if (failure instanceof AuthError && failure.status === 401) {
           const clearing = verifyAndApply(null);

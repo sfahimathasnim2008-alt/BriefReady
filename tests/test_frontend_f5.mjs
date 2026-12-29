@@ -421,6 +421,64 @@ test("production bootstrap discards a token acquired after the Firebase uid chan
   assert.equal(signouts, 0);
 });
 
+test("production bootstrap discards pending Account A identity JSON after Firebase switches to B", async () => {
+  const originalStorageDescriptor = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+  const values = new Map([["briefready_pending_request", JSON.stringify({ uid: "account-a", request_text: "private A draft" })]]);
+  const storage = {
+    getItem: (key) => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, value),
+    removeItem: (key) => values.delete(key),
+  };
+  Object.defineProperty(globalThis, "sessionStorage", { configurable: true, value: storage });
+  try {
+    let currentUser = { uid: "account-a", email: "a@example.com" };
+    let authObserver;
+    let finishIdentityJson;
+    const authAdapter = adapter({
+      waitForInitialAuthState: async () => currentUser,
+      getCurrentUser: () => currentUser,
+      onAuthStateChanged: (callback) => { authObserver = callback; return () => {}; },
+      getIdToken: async (_forceRefresh, ownerUser) => `${ownerUser.uid}-token`,
+    });
+    const { documentRef, elements } = createProductionDocument();
+    const runtime = bootstrapApplication({ documentRef, authAdapter, fetchImpl: (url, options) => {
+      if (url !== "/api/auth/me") return Promise.resolve(httpResponse(200, {}));
+      if (options.headers.get("Authorization") === "Bearer account-a-token") {
+        return Promise.resolve({
+          status: 200,
+          ok: true,
+          json: () => new Promise((resolve) => { finishIdentityJson = () => resolve({ uid: "account-a", email: "a@example.com" }); }),
+        });
+      }
+      return Promise.resolve(httpResponse(200, { uid: "account-b", email: "b@example.com" }));
+    } });
+    for (let attempt = 0; attempt < 100 && !finishIdentityJson; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(typeof finishIdentityJson, "function", "Account A identity JSON should be pending");
+
+    currentUser = { uid: "account-b", email: "b@example.com" };
+    finishIdentityJson();
+    await runtime.authController.ready;
+
+    assert.equal(runtime.authController.getUser(), null);
+    assert.equal(elements.get("#workspace").hidden, true);
+    assert.equal(elements.get("#auth-gate").hidden, false);
+    assert.equal(elements.get("#auth-user-email").textContent, "");
+    assert.equal(elements.get("#message").value, "");
+    assert.equal(values.has("briefready_pending_request"), true);
+
+    authObserver(currentUser);
+    for (let attempt = 0; attempt < 100 && runtime.authController.getUser()?.uid !== "account-b"; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(runtime.authController.getUser()?.uid, "account-b");
+    assert.equal(elements.get("#workspace").hidden, false);
+    assert.equal(elements.get("#auth-user-email").textContent, "b@example.com");
+    assert.equal(elements.get("#message").value, "");
+    assert.equal(values.has("briefready_pending_request"), false);
+  } finally {
+    if (originalStorageDescriptor) Object.defineProperty(globalThis, "sessionStorage", originalStorageDescriptor);
+    else delete globalThis.sessionStorage;
+  }
+});
+
 test("production application bootstrap ignores a late 401 after switching accounts", async () => {
   let currentUser = { uid: "account-a" };
   let finishRequest;
