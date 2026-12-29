@@ -1,8 +1,8 @@
 import unittest
 from copy import deepcopy
 
-from backend.app import app
 from backend.validator import AnalysisValidationError, validate_analysis
+from tests.auth_fixtures import authenticated_client
 
 REQUEST_TEXT = "  I need a bakery website with online orders.\n"
 ANALYSIS = {
@@ -77,7 +77,7 @@ class ValidatorTests(unittest.TestCase):
 
 class ValidateAnalysisEndpointTests(unittest.TestCase):
     def setUp(self):
-        self.client = app.test_client()
+        self.client = authenticated_client(self)
         self.url = "/api/validate-analysis"
 
     def assert_error(self, response, message):

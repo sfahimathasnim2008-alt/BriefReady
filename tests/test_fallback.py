@@ -1,8 +1,8 @@
 import unittest
 
-from backend.app import app
 from backend.fallback import build_fallback_analysis
 from backend.validator import validate_analysis
+from tests.auth_fixtures import authenticated_client
 
 
 class FallbackTests(unittest.TestCase):
@@ -81,7 +81,7 @@ class FallbackTests(unittest.TestCase):
 
 class FallbackEndpointTests(unittest.TestCase):
     def setUp(self):
-        self.client = app.test_client()
+        self.client = authenticated_client(self)
         self.url = "/api/fallback-analysis"
 
     def test_response_structure_and_server_owned_mode(self):

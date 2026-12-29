@@ -1,9 +1,10 @@
 from pathlib import Path
 
-from flask import Flask, jsonify, request
+from flask import Flask, g, jsonify, request
 from werkzeug.exceptions import BadRequest, RequestEntityTooLarge
 
 from .analysis import ANALYSIS_JSON_SCHEMA, MODEL_ID, SYSTEM_PROMPT
+from .auth import require_authentication
 from .brief import MAX_ANALYSIS_BODY_BYTES, MAX_BRIEF_BODY_BYTES, create_brief, validate_brief
 from .fallback import build_fallback_analysis
 from .questions import (
@@ -29,7 +30,16 @@ def health():
     return jsonify(status="ok")
 
 
+@app.get("/api/auth/me")
+@require_authentication
+def auth_me():
+    response = jsonify(g.auth_user)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 @app.get("/api/analysis-config")
+@require_authentication
 def analysis_config():
     return jsonify(model_id=MODEL_ID, system_prompt=SYSTEM_PROMPT, json_schema=ANALYSIS_JSON_SCHEMA)
 
@@ -50,6 +60,7 @@ def validate_request_text(data):
 
 
 @app.post("/api/analyze")
+@require_authentication
 def analyze():
     try:
         request_text = validate_request_text(request.get_json(silent=True))
@@ -60,6 +71,7 @@ def analyze():
 
 
 @app.post("/api/validate-analysis")
+@require_authentication
 def validate_analysis_endpoint():
     data = request.get_json(silent=True)
     try:
@@ -76,6 +88,7 @@ def validate_analysis_endpoint():
 
 
 @app.post("/api/fallback-analysis")
+@require_authentication
 def fallback_analysis_endpoint():
     try:
         request_text = validate_request_text(request.get_json(silent=True))
@@ -122,6 +135,7 @@ def _brief_response(brief):
 
 
 @app.post("/api/brief/create")
+@require_authentication
 def create_brief_endpoint():
     try:
         analysis = _read_brief_json(MAX_ANALYSIS_BODY_BYTES)
@@ -131,6 +145,7 @@ def create_brief_endpoint():
 
 
 @app.post("/api/brief/validate")
+@require_authentication
 def validate_brief_endpoint():
     try:
         brief = _read_brief_json(MAX_BRIEF_BODY_BYTES)
@@ -150,11 +165,13 @@ def _validate_question_brief(brief):
 
 
 @app.get("/api/questions/config")
+@require_authentication
 def questions_config():
     return jsonify(model_id=MODEL_ID, system_prompt=QUESTIONS_SYSTEM_PROMPT, json_schema=QUESTIONS_JSON_SCHEMA)
 
 
 @app.post("/api/questions/fallback")
+@require_authentication
 def fallback_questions_endpoint():
     try:
         brief = _validate_question_brief(_read_brief_json(MAX_BRIEF_BODY_BYTES))
@@ -164,6 +181,7 @@ def fallback_questions_endpoint():
 
 
 @app.post("/api/questions/validate")
+@require_authentication
 def validate_questions_endpoint():
     try:
         data = _read_brief_json(MAX_BRIEF_BODY_BYTES)
