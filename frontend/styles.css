@@ -4,6 +4,7 @@
 
 body {
   --accent: #006d60;
+  --ink: #152e2b;
   --muted: #536663;
   --padding: clamp(1.125rem, 4vw, 2rem);
   max-width: 52rem;
@@ -102,7 +103,7 @@ textarea::placeholder {
   color: #657572;
 }
 
-textarea:focus, button:focus-visible {
+input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-visible, summary:focus-visible {
   outline: 3px solid var(--accent);
   outline-offset: 3px;
 }
@@ -264,6 +265,199 @@ h2 svg, #loading {
   font-size: 0.875rem;
 }
 
+.editable-brief {
+  margin-top: 1.5rem;
+  padding: 1.25rem;
+  border: 1px solid #cbd9d2;
+  border-radius: 1rem;
+  background: #fff;
+}
+
+.brief-heading {
+  display: grid;
+  gap: 0.85rem;
+}
+
+.brief-heading {
+  grid-template-columns: 1fr auto;
+  align-items: center;
+}
+
+.brief-heading h2 {
+  margin-top: 0.2rem;
+}
+
+.brief-status {
+  padding: 0.3rem 0.65rem;
+  border-radius: 999px;
+  background: #e7f5ef;
+  color: #075f50;
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+
+.brief-status[data-edited="true"] {
+  background: #fff2dc;
+  color: #885500;
+}
+
+.brief-title-field {
+  display: grid;
+  gap: 0.35rem;
+  margin-top: 1rem;
+  color: #344944;
+  font-size: 0.9rem;
+  font-weight: 650;
+}
+
+.brief-title-field input, .brief-item-input, .brief-reason-input, .brief-category {
+  width: 100%;
+  min-width: 0;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid #bdcbc4;
+  border-radius: 0.5rem;
+  background: #fff;
+  color: var(--ink);
+  font: inherit;
+  font-weight: 400;
+}
+
+.brief-loading, .brief-error {
+  margin-top: 0.8rem;
+  font-size: 0.9rem;
+}
+
+.brief-loading {
+  color: var(--muted);
+}
+
+.brief-error {
+  padding: 0.65rem 0.8rem;
+  border-left: 3px solid #bd4540;
+  border-radius: 0.35rem;
+  background: #fff7f6;
+  color: #782f2c;
+}
+
+.brief-groups {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.875rem;
+  margin-top: 1.25rem;
+}
+
+.brief-group {
+  min-width: 0;
+  padding: 0.9rem;
+  border: 1px solid #dce5e0;
+  border-radius: 0.75rem;
+  background: #f9fbfa;
+}
+
+.brief-group h3 {
+  margin: 0;
+}
+
+.brief-group ul {
+  display: grid;
+  gap: 0.55rem;
+  margin: 0.75rem 0;
+  padding: 0;
+  list-style: none;
+}
+
+.brief-item-row {
+  display: grid;
+  gap: 0.4rem;
+}
+
+.brief-item-input, .brief-reason-input {
+  grid-column: 1 / 2;
+  min-height: 2.7rem;
+  margin: 0;
+  resize: vertical;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.brief-item-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.brief-source {
+  padding: 0.2rem 0.5rem;
+  border-radius: 999px;
+  background: #e8efec;
+  color: #38534a;
+  font-size: 0.72rem;
+  font-weight: 700;
+}
+
+.brief-source[data-draft="true"] {
+  background: #fff2dc;
+  color: #885500;
+}
+
+.brief-evidence {
+  margin: 0;
+  color: #435652;
+  font-size: 0.82rem;
+  white-space: pre-wrap;
+}
+
+.brief-remove {
+  min-height: 2.5rem;
+  padding: 0.4rem 0.65rem;
+}
+
+.brief-original, .brief-disclaimer {
+  margin-top: 1rem;
+}
+
+.brief-original summary {
+  cursor: pointer;
+  font-weight: 650;
+}
+
+.brief-original pre {
+  max-height: 18rem;
+  overflow: auto;
+  padding: 0.8rem;
+  border-radius: 0.5rem;
+  background: #f4f7f5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.brief-disclaimer {
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
+.brief-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  margin-top: 0.9rem;
+}
+
+#save-brief-button {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+#editable-brief [hidden] {
+  display: none;
+}
+
+#editable-brief[hidden] {
+  display: none;
+}
+
 .requirement-groups {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -366,7 +560,7 @@ h2 svg, #loading {
 }
 
 @media (max-width: 46rem) {
-  .requirement-groups {
+  .requirement-groups, .brief-groups {
     grid-template-columns: 1fr;
   }
 }
@@ -383,5 +577,14 @@ h2 svg, #loading {
   button {
     flex: auto;
     padding-inline: 0.75rem;
+  }
+
+  .editable-brief {
+    padding: 1rem;
+  }
+
+  .brief-heading {
+    grid-template-columns: 1fr;
+    justify-items: start;
   }
 }
