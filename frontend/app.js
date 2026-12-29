@@ -91,6 +91,7 @@ export function createAnalysisController({
   let originalBriefState = null;
   let savedBriefState = null;
   let originalAnalysisState = null;
+  let briefValidated = false;
   let briefRequestToken = 0;
   let briefRequestController = null;
   let manualRequirementCounter = 0;
@@ -168,8 +169,47 @@ export function createAnalysisController({
   function updateBriefStatus() {
     if (!briefState || !briefStatus) return;
     const edited = JSON.stringify(briefState) !== JSON.stringify(savedBriefState);
-    briefStatus.textContent = edited ? "Edited" : "Unsaved";
+    briefStatus.textContent = edited ? "Unsaved Changes" : (briefValidated ? "Validated" : "Unsaved");
     briefStatus.dataset.edited = String(edited);
+  }
+
+  function originalRequirementFor(requirement) {
+    return originalBriefState?.requirements.find((item) => item.id === requirement.id) ?? null;
+  }
+
+  function requirementMatchesOriginal(requirement, originalRequirement) {
+    return Boolean(originalRequirement
+      && requirement.requirement === originalRequirement.requirement
+      && requirement.category === originalRequirement.category
+      && (requirement.reason ?? null) === (originalRequirement.reason ?? null));
+  }
+
+  function syncRequirementProvenance(requirement) {
+    const originalRequirement = originalRequirementFor(requirement);
+    if (requirementMatchesOriginal(requirement, originalRequirement)) {
+      requirement.source = originalRequirement.source;
+      requirement.evidence = originalRequirement.evidence;
+    } else {
+      requirement.source = "manual";
+      requirement.evidence = null;
+    }
+    return originalRequirement;
+  }
+
+  function updateRequirementProvenance(requirement, source, evidence) {
+    const originalRequirement = syncRequirementProvenance(requirement);
+    const changed = Boolean(originalRequirement && !requirementMatchesOriginal(requirement, originalRequirement));
+    source.textContent = changed
+      ? (originalRequirement.source === "manual" ? "Manual Draft" : "Edited Draft")
+      : (originalRequirement ? ({ ai: "AI", fallback: "Fallback", manual: "Manual" })[originalRequirement.source] : "Manual");
+    source.dataset.draft = String(changed);
+    if (originalRequirement?.evidence) {
+      evidence.textContent = `Original evidence: ${originalRequirement.evidence}`;
+      evidence.hidden = false;
+    } else {
+      evidence.textContent = "";
+      evidence.hidden = true;
+    }
   }
 
   function updateBriefBusy(isBusy, text = "") {
@@ -195,21 +235,20 @@ export function createAnalysisController({
       if (requirement.category !== category) return;
       const row = documentRef.createElement("li");
       row.className = "brief-item-row";
-      const input = documentRef.createElement("input");
+      const input = documentRef.createElement("textarea");
       input.className = "brief-item-input";
-      input.type = "text";
       input.maxLength = 2_000;
       input.value = requirement.requirement;
       input.setAttribute("aria-label", `${category} requirement`);
       input.addEventListener("input", () => {
         briefState.requirements[index].requirement = input.value;
+        updateRequirementProvenance(briefState.requirements[index], source, evidence);
         updateBriefStatus();
       });
       const meta = documentRef.createElement("div");
       meta.className = "brief-item-meta";
       const source = documentRef.createElement("span");
       source.className = "brief-source";
-      source.textContent = ({ ai: "AI", fallback: "Fallback", manual: "Manual" })[requirement.source] ?? "Manual";
       meta.append(source);
       const remove = documentRef.createElement("button");
       remove.className = "brief-remove";
@@ -224,9 +263,8 @@ export function createAnalysisController({
       });
       meta.append(remove);
       row.append(input, meta);
-      const reason = documentRef.createElement("input");
+      const reason = documentRef.createElement("textarea");
       reason.className = "brief-reason-input";
-      reason.type = "text";
       reason.maxLength = 2_000;
       reason.value = requirement.reason ?? "";
       reason.placeholder = "Clarification reason (optional)";
@@ -234,15 +272,14 @@ export function createAnalysisController({
       reason.disabled = Boolean(briefSaveButton?.disabled);
       reason.addEventListener("input", () => {
         briefState.requirements[index].reason = reason.value || null;
+        updateRequirementProvenance(briefState.requirements[index], source, evidence);
         updateBriefStatus();
       });
       row.append(reason);
-      if (requirement.evidence) {
-        const evidence = documentRef.createElement("p");
-        evidence.className = "brief-evidence";
-        evidence.textContent = `Original evidence: ${requirement.evidence}`;
-        row.append(evidence);
-      }
+      const evidence = documentRef.createElement("p");
+      evidence.className = "brief-evidence";
+      row.append(evidence);
+      updateRequirementProvenance(requirement, source, evidence);
       const categorySelect = documentRef.createElement("select");
       categorySelect.className = "brief-category";
       categorySelect.setAttribute("aria-label", "Requirement category");
@@ -257,6 +294,7 @@ export function createAnalysisController({
       categorySelect.disabled = Boolean(briefSaveButton?.disabled);
       categorySelect.addEventListener("change", () => {
         briefState.requirements[index].category = categorySelect.value;
+        updateRequirementProvenance(briefState.requirements[index], source, evidence);
         renderAllBriefItems();
         updateBriefStatus();
       });
@@ -300,6 +338,7 @@ export function createAnalysisController({
     briefState = null;
     originalBriefState = null;
     savedBriefState = null;
+    briefValidated = false;
     if (briefError) { briefError.textContent = ""; briefError.hidden = true; }
     if (briefStatus) briefStatus.textContent = "Loading";
     updateBriefBusy(true, "Creating editable brief...");
@@ -351,6 +390,7 @@ export function createAnalysisController({
       const normalized = unwrapBrief(validated);
       briefState = normalized;
       savedBriefState = copyBriefState(normalized);
+      briefValidated = true;
       renderBrief();
       if (briefError) briefError.hidden = true;
     } catch (failure) {
@@ -396,6 +436,7 @@ export function createAnalysisController({
     originalBriefState = null;
     savedBriefState = null;
     originalAnalysisState = null;
+    briefValidated = false;
     if (briefSection) briefSection.hidden = true;
     if (briefTitleInput) briefTitleInput.value = "";
     if (briefOriginalAnalysis) briefOriginalAnalysis.textContent = "";
@@ -583,7 +624,7 @@ export function createAnalysisController({
     }
   }
 
-  async function renderAnalysis(data, note = "") {
+  function renderAnalysis(data, note = "") {
     original.textContent = data?.original_text ?? "";
     const isFallback = data?.analysis_mode === "fallback";
     analysis.dataset.mode = isFallback ? "fallback" : "ai";
@@ -598,7 +639,7 @@ export function createAnalysisController({
       noteElement.hidden = !note;
     }
     analysis.hidden = false;
-    await populateBrief(data);
+    void populateBrief(data);
   }
 
   function isCurrent(task) {

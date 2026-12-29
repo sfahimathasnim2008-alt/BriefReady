@@ -19,7 +19,7 @@ class Element {
   setAttribute(name, value) { this.attributes[name] = value; }
   focus() { if (this.ownerDocument) this.ownerDocument.activeElement = this; }
   querySelector(selector) {
-    if (selector === "input") return this.children.find((child) => child.type === "text") ?? null;
+    if (selector === "input") return this.children.find((child) => child.type === "text" || child.tagName === "TEXTAREA") ?? null;
     return null;
   }
   dispatch(name) { this.listeners.get(name)?.({ preventDefault() {} }); }
@@ -38,27 +38,27 @@ const selectors = [
 ];
 
 const analysisResponse = {
-  original_text: "Build a bakery website with online ordering.",
+  original_text: "Build a bakery website with online ordering. Show products. Delivery area is undecided. Launch date is not set.",
   analysis_mode: "fallback",
   project_type: "Bakery website",
   confirmed: [
-    { requirement: "Online ordering", evidence: "The client requested online ordering.", reason: null },
-    { requirement: "Product gallery", evidence: "Show products.", reason: null },
+    { requirement: "Online ordering", evidence: "online ordering" },
+    { requirement: "Product gallery", evidence: "Show products" },
   ],
-  unclear: [{ requirement: "Delivery area", evidence: "Delivery was mentioned.", reason: "Area is unspecified." }],
-  missing: [{ requirement: "Launch date", evidence: null, reason: null }],
+  unclear: [{ requirement: "Delivery area", evidence: "Delivery area", reason: "Area is unspecified." }],
+  missing: [{ requirement: "Launch date", reason: "Launch timing is unspecified." }],
 };
 
 function makeInitialBrief(originalAnalysis) {
   const source = originalAnalysis.analysis_mode === "fallback" ? "fallback" : "ai";
   const requirements = [];
   for (const category of ["confirmed", "unclear", "missing"]) {
-    originalAnalysis[category].forEach((item, index) => requirements.push({
-      id: `${category}-${index + 1}`,
+    originalAnalysis[category].forEach((item) => requirements.push({
+      id: `req-${requirements.length + 1}`,
       requirement: item.requirement,
       category,
       source,
-      original_requirement_id: `${category}-${index + 1}`,
+      original_requirement_id: `req-${requirements.length + 1}`,
       evidence: item.evidence ?? null,
       reason: item.reason ?? null,
     }));
@@ -70,14 +70,29 @@ function response(status, body) {
   return { ok: status >= 200 && status < 300, status, json: async () => body };
 }
 
+function normalizeBrief(brief) {
+  const originals = new Map(brief.original_analysis.confirmed.concat(brief.original_analysis.unclear, brief.original_analysis.missing)
+    .map((item, index) => [`req-${index + 1}`, item]));
+  return {
+    ...brief,
+    requirements: brief.requirements.map((item) => {
+      const original = originals.get(item.original_requirement_id);
+      const originalCategory = original && ["confirmed", "unclear", "missing"].find((category) => brief.original_analysis[category].includes(original));
+      const unchanged = Boolean(original && item.requirement === original.requirement && item.category === originalCategory && item.reason === (original.reason ?? null));
+      return { ...item, source: unchanged ? brief.original_analysis.analysis_mode : "manual", evidence: unchanged ? (original.evidence ?? null) : null };
+    }),
+  };
+}
+
 function makeController({ analysisMode = "fallback", createImpl, validateImpl } = {}) {
   const elements = new Map(selectors.map((selector) => [selector, new Element()]));
   const documentRef = {
     body: new Element(),
     activeElement: null,
     querySelector: (selector) => elements.get(selector) ?? null,
-    createElement: () => {
+    createElement: (tagName) => {
       const element = new Element();
+      element.tagName = String(tagName).toUpperCase();
       element.ownerDocument = documentRef;
       return element;
     },
@@ -97,12 +112,15 @@ function makeController({ analysisMode = "fallback", createImpl, validateImpl } 
         const payload = JSON.parse(options.body);
         return response(200, { ...payload.analysis, original_text: payload.request_text, analysis_mode: "ai" });
       }
-      if (url === "/api/fallback-analysis") return response(200, { ...analysisResponse, analysis_mode: "fallback" });
+      if (url === "/api/fallback-analysis") {
+        const payload = JSON.parse(options.body);
+        return response(200, { ...analysisResponse, original_text: payload.request_text, analysis_mode: "fallback" });
+      }
       if (url === "/api/brief/create") {
         return createImpl ? createImpl(options) : response(200, makeInitialBrief(JSON.parse(options.body)));
       }
       if (url === "/api/brief/validate") {
-        return validateImpl ? validateImpl(options) : response(200, JSON.parse(options.body));
+        return validateImpl ? validateImpl(options) : response(200, normalizeBrief(JSON.parse(options.body)));
       }
       throw new Error(`Unexpected endpoint ${url}`);
     },
@@ -120,7 +138,10 @@ function makeController({ analysisMode = "fallback", createImpl, validateImpl } 
   return { controller, elements, calls };
 }
 
-function startFallback(controller) { return controller.submit("Client input"); }
+async function startFallback(controller) {
+  await controller.submit(analysisResponse.original_text);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+}
 
 test("create receives the complete analysis and renders returned brief with analysis preserved", async () => {
   const { controller, elements, calls } = makeController();
@@ -148,9 +169,14 @@ test("AI analysis also calls brief create with the complete F2 result", async ()
   const payload = JSON.parse(createCall.options.body);
   assert.deepEqual(Object.keys(payload).sort(), Object.keys(analysisResponse).sort());
   assert.equal(payload.analysis_mode, "ai");
-  assert.equal(payload.original_text, "Client input");
+  assert.equal(payload.original_text, analysisResponse.original_text);
   assert.equal(controller.getBriefState().original_analysis.analysis_mode, "ai");
   assert.equal(elements.get("#brief-confirmed-list").children[0].children[1].children[0].textContent, "AI");
+  elements.get("#save-brief-button").dispatch("click");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(calls.filter(({ url }) => url === "/api/brief/validate").length, 1);
+  assert.equal(controller.getBriefState().requirements[0].source, "ai");
+  assert.equal(elements.get("#brief-status").textContent, "Validated");
 });
 
 test("requirements support manual add, text edit, category change, delete, source labels, and evidence", async () => {
@@ -159,7 +185,33 @@ test("requirements support manual add, text edit, category change, delete, sourc
   const initial = controller.getBriefState();
   const firstConfirmed = elements.get("#brief-confirmed-list").children[0];
   assert.equal(firstConfirmed.children[1].children[0].textContent, "Fallback");
-  assert.equal(firstConfirmed.children[3].textContent, "Original evidence: The client requested online ordering.");
+  assert.equal(firstConfirmed.children[3].textContent, "Original evidence: online ordering");
+
+  firstConfirmed.children[0].value = "Online ordering and pickup";
+  firstConfirmed.children[0].dispatch("input");
+  assert.equal(firstConfirmed.children[1].children[0].textContent, "Edited Draft");
+  assert.equal(firstConfirmed.children[3].textContent, "Original evidence: online ordering");
+  assert.equal(controller.getBriefState().requirements[0].evidence, null);
+  firstConfirmed.children[0].value = initial.requirements[0].requirement;
+  firstConfirmed.children[0].dispatch("input");
+  assert.equal(firstConfirmed.children[1].children[0].textContent, "Fallback");
+  assert.equal(controller.getBriefState().requirements[0].evidence, "online ordering");
+
+  const originalUnclear = elements.get("#brief-unclear-list").children[0];
+  originalUnclear.children[2].value = "Ask about exact service region";
+  originalUnclear.children[2].dispatch("input");
+  assert.equal(originalUnclear.children[1].children[0].textContent, "Edited Draft");
+  originalUnclear.children[2].value = initial.requirements.find((item) => item.category === "unclear").reason;
+  originalUnclear.children[2].dispatch("input");
+  assert.equal(originalUnclear.children[1].children[0].textContent, "Fallback");
+
+  originalUnclear.children.at(-1).value = "confirmed";
+  originalUnclear.children.at(-1).dispatch("change");
+  const recategorized = elements.get("#brief-confirmed-list").children.find((row) => row.children[1].children[0].textContent === "Edited Draft");
+  assert.ok(recategorized);
+  recategorized.children.at(-1).value = "unclear";
+  recategorized.children.at(-1).dispatch("change");
+  assert.equal(elements.get("#brief-unclear-list").children[0].children[1].children[0].textContent, "Fallback");
 
   elements.get("#brief-title").value = "Bakery web launch";
   elements.get("#brief-title").dispatch("input");
@@ -192,7 +244,7 @@ test("requirements support manual add, text edit, category change, delete, sourc
   const deleteRow = elements.get("#brief-confirmed-list").children[0];
   deleteRow.children[1].children[1].dispatch("click");
   assert.equal(controller.getBriefState().requirements.some((item) => item.id === initial.requirements[0].id), false);
-  assert.equal(elements.get("#brief-status").textContent, "Edited");
+  assert.equal(elements.get("#brief-status").textContent, "Unsaved Changes");
 });
 
 test("Save Changes sends the full brief and replaces state with normalized response", async () => {
@@ -224,7 +276,7 @@ test("Save Changes sends the full brief and replaces state with normalized respo
   assert.equal(controller.getBriefState().project_title, "Final bakery brief");
   assert.equal(controller.getBriefState().requirements.find((item) => item.source === "manual").requirement, "Confirm launch date");
   assert.equal(elements.get("#brief-title").value, "Final bakery brief");
-  assert.equal(elements.get("#brief-status").textContent, "Unsaved");
+  assert.equal(elements.get("#brief-status").textContent, "Validated");
 });
 
 test("create loading and errors are shown without hiding the analysis", async () => {
@@ -361,6 +413,88 @@ test("stale create and validate responses cannot restore a cleared brief", async
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(validating.controller.getBriefState(), null);
   assert.equal(validating.elements.get("#editable-brief").hidden, true);
+});
+
+test("replacement analysis wins over pending create and validate responses", async () => {
+  let createCount = 0;
+  let resolveFirstCreate;
+  let signalFirstCreate;
+  const firstCreateStarted = new Promise((resolve) => { signalFirstCreate = resolve; });
+  let firstAnalysis;
+  const creating = makeController({ createImpl: (options) => {
+    createCount += 1;
+    const analysis = JSON.parse(options.body);
+    if (createCount === 1) {
+      firstAnalysis = analysis;
+      return new Promise((resolve) => { resolveFirstCreate = () => resolve(response(200, makeInitialBrief(analysis))); signalFirstCreate(); });
+    }
+    return response(200, makeInitialBrief(analysis));
+  } });
+  const firstAnalysisPending = startFallback(creating.controller);
+  await firstCreateStarted;
+  await firstAnalysisPending;
+  assert.equal(creating.elements.get("#controls").disabled, false);
+  await creating.controller.submit("Replacement request with a different scope.");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(creating.controller.getBriefState().original_analysis.original_text, "Replacement request with a different scope.");
+  resolveFirstCreate();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(creating.controller.getBriefState().original_analysis.original_text, "Replacement request with a different scope.");
+
+  let resolveValidation;
+  let signalValidation;
+  const validationStarted = new Promise((resolve) => { signalValidation = resolve; });
+  const validating = makeController({ validateImpl: (options) => new Promise((resolve) => {
+    resolveValidation = () => resolve(response(200, normalizeBrief(JSON.parse(options.body))));
+    signalValidation();
+  }) });
+  await startFallback(validating.controller);
+  validating.elements.get("#save-brief-button").dispatch("click");
+  await validationStarted;
+  await validating.controller.submit("Replacement while validation is pending.");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  resolveValidation();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(validating.controller.getBriefState().original_analysis.original_text, "Replacement while validation is pending.");
+});
+
+test("network failure preserves multiline edits and retry succeeds as Validated", async () => {
+  let validationCalls = 0;
+  let submitted;
+  const { controller, elements, calls } = makeController({ validateImpl: (options) => {
+    validationCalls += 1;
+    submitted = JSON.parse(options.body);
+    if (validationCalls === 1) throw new Error("Network connection failed.");
+    return response(200, normalizeBrief(submitted));
+  } });
+  await startFallback(controller);
+  elements.get("#add-unclear-item").dispatch("click");
+  const addedRow = elements.get("#brief-unclear-list").children.at(-1);
+  addedRow.children[0].value = "Confirm delivery\nservice area";
+  addedRow.children[0].dispatch("input");
+  addedRow.children[2].value = "Ask the client\nwhich regions are included";
+  addedRow.children[2].dispatch("input");
+  elements.get("#save-brief-button").dispatch("click");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(elements.get("#brief-error").hidden, false);
+  assert.match(elements.get("#brief-error").textContent, /Network connection failed/);
+  assert.equal(controller.getBriefState().requirements.at(-1).requirement, "Confirm delivery\nservice area");
+  assert.equal(controller.getBriefState().requirements.at(-1).reason, "Ask the client\nwhich regions are included");
+  assert.deepEqual(submitted.requirements.at(-1), {
+    id: controller.getBriefState().requirements.at(-1).id,
+    requirement: "Confirm delivery\nservice area",
+    category: "unclear",
+    source: "manual",
+    original_requirement_id: null,
+    evidence: null,
+    reason: "Ask the client\nwhich regions are included",
+  });
+
+  elements.get("#save-brief-button").dispatch("click");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(calls.filter(({ url }) => url === "/api/brief/validate").length, 2);
+  assert.equal(elements.get("#brief-error").hidden, true);
+  assert.equal(elements.get("#brief-status").textContent, "Validated");
 });
 
 test("manual requirements stop at 200 and backend limit errors preserve edits", async () => {

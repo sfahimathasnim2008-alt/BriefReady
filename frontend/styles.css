@@ -4,6 +4,7 @@
 
 body {
   --accent: #006d60;
+  --ink: #152e2b;
   --muted: #536663;
   --padding: clamp(1.125rem, 4vw, 2rem);
   max-width: 52rem;
@@ -102,7 +103,7 @@ textarea::placeholder {
   color: #657572;
 }
 
-textarea:focus, button:focus-visible {
+input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-visible, summary:focus-visible {
   outline: 3px solid var(--accent);
   outline-offset: 3px;
 }
@@ -372,6 +373,11 @@ h2 svg, #loading {
 
 .brief-item-input, .brief-reason-input {
   grid-column: 1 / 2;
+  min-height: 2.7rem;
+  margin: 0;
+  resize: vertical;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .brief-item-meta {
@@ -388,7 +394,11 @@ h2 svg, #loading {
   color: #38534a;
   font-size: 0.72rem;
   font-weight: 700;
-  text-transform: lowercase;
+}
+
+.brief-source[data-draft="true"] {
+  background: #fff2dc;
+  color: #885500;
 }
 
 .brief-evidence {
@@ -556,9 +566,6 @@ h2 svg, #loading {
 }
 
 @media (max-width: 32rem) {
-}
-
-@media (max-width: 32rem) {
   .illustration {
     display: none;
   }
@@ -570,5 +577,14 @@ h2 svg, #loading {
   button {
     flex: auto;
     padding-inline: 0.75rem;
+  }
+
+  .editable-brief {
+    padding: 1rem;
+  }
+
+  .brief-heading {
+    grid-template-columns: 1fr;
+    justify-items: start;
   }
 }
