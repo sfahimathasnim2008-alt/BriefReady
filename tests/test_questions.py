@@ -4,6 +4,7 @@ import unittest
 from backend.app import app
 from backend.brief import MAX_BRIEF_BODY_BYTES
 from backend.questions import build_fallback_questions
+from tests.auth_fixtures import authenticated_client
 
 
 ENDPOINT = "/api/questions/fallback"
@@ -24,7 +25,7 @@ ANALYSIS = {
 
 class FallbackQuestionsTests(unittest.TestCase):
     def setUp(self):
-        self.client = app.test_client()
+        self.client = authenticated_client(self)
 
     def create_brief(self, analysis=ANALYSIS):
         response = self.client.post("/api/brief/create", json=analysis)
@@ -320,7 +321,7 @@ class AIQuestionsTests(unittest.TestCase):
     endpoint = "/api/questions/validate"
 
     def setUp(self):
-        self.client = app.test_client()
+        self.client = authenticated_client(self)
         response = self.client.post("/api/brief/create", json=ANALYSIS)
         self.assertEqual(response.status_code, 200)
         self.brief = response.get_json()

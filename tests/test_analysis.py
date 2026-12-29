@@ -1,12 +1,12 @@
 import unittest
 
 from backend.analysis import ANALYSIS_JSON_SCHEMA, SYSTEM_PROMPT
-from backend.app import app
+from tests.auth_fixtures import authenticated_client
 
 
 class AnalysisConfigTests(unittest.TestCase):
     def setUp(self):
-        self.client = app.test_client()
+        self.client = authenticated_client(self)
 
     def test_returns_selected_model_and_shared_prompt(self):
         response = self.client.get("/api/analysis-config")

@@ -3,6 +3,7 @@ import unittest
 
 from backend.app import app
 from backend.brief import MAX_ANALYSIS_BODY_BYTES, MAX_BRIEF_BODY_BYTES
+from tests.auth_fixtures import authenticated_client
 
 
 CREATE = "/api/brief/create"
@@ -24,7 +25,7 @@ ANALYSIS = {
 
 class BriefEndpointTests(unittest.TestCase):
     def setUp(self):
-        self.client = app.test_client()
+        self.client = authenticated_client(self)
 
     def assert_invalid(self, response):
         self.assertEqual(response.status_code, 400, response.get_data(as_text=True))
