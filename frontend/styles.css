@@ -309,7 +309,7 @@ h2 svg, #loading {
   font-weight: 650;
 }
 
-.brief-title-field input, .brief-item-input, .brief-category {
+.brief-title-field input, .brief-item-input, .brief-reason-input, .brief-category {
   width: 100%;
   min-width: 0;
   padding: 0.65rem 0.75rem;
@@ -370,7 +370,7 @@ h2 svg, #loading {
   gap: 0.4rem;
 }
 
-.brief-item-input {
+.brief-item-input, .brief-reason-input {
   grid-column: 1 / 2;
 }
 

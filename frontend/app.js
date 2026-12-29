@@ -135,6 +135,22 @@ export function createAnalysisController({
 
   function copyBriefState(state) { return state ? cloneJson(state) : null; }
 
+  function briefPayload(state) {
+    return {
+      project_title: state.project_title,
+      original_analysis: copyBriefState(state.original_analysis),
+      requirements: state.requirements.map((item) => ({
+        id: item.id,
+        requirement: item.requirement,
+        category: item.category,
+        source: item.source,
+        original_requirement_id: item.original_requirement_id,
+        evidence: item.evidence,
+        reason: item.reason,
+      })),
+    };
+  }
+
   function briefHasValidShape(value) {
     return Boolean(value && typeof value === "object"
       && typeof value.project_title === "string"
@@ -182,6 +198,7 @@ export function createAnalysisController({
       const input = documentRef.createElement("input");
       input.className = "brief-item-input";
       input.type = "text";
+      input.maxLength = 2_000;
       input.value = requirement.requirement;
       input.setAttribute("aria-label", `${category} requirement`);
       input.addEventListener("input", () => {
@@ -192,7 +209,7 @@ export function createAnalysisController({
       meta.className = "brief-item-meta";
       const source = documentRef.createElement("span");
       source.className = "brief-source";
-      source.textContent = requirement.source;
+      source.textContent = ({ ai: "AI", fallback: "Fallback", manual: "Manual" })[requirement.source] ?? "Manual";
       meta.append(source);
       const remove = documentRef.createElement("button");
       remove.className = "brief-remove";
@@ -207,6 +224,19 @@ export function createAnalysisController({
       });
       meta.append(remove);
       row.append(input, meta);
+      const reason = documentRef.createElement("input");
+      reason.className = "brief-reason-input";
+      reason.type = "text";
+      reason.maxLength = 2_000;
+      reason.value = requirement.reason ?? "";
+      reason.placeholder = "Clarification reason (optional)";
+      reason.setAttribute("aria-label", `${category} clarification reason`);
+      reason.disabled = Boolean(briefSaveButton?.disabled);
+      reason.addEventListener("input", () => {
+        briefState.requirements[index].reason = reason.value || null;
+        updateBriefStatus();
+      });
+      row.append(reason);
       if (requirement.evidence) {
         const evidence = documentRef.createElement("p");
         evidence.className = "brief-evidence";
@@ -306,7 +336,7 @@ export function createAnalysisController({
     const controller = new AbortController();
     briefRequestController = controller;
     const requestTask = { controller };
-    const submittedBrief = copyBriefState(briefState);
+    const submittedBrief = briefPayload(briefState);
     if (briefError) { briefError.textContent = ""; briefError.hidden = true; }
     updateBriefBusy(true, "Validating changes...");
     try {
@@ -869,6 +899,13 @@ export function createAnalysisController({
   for (const kind of ["confirmed", "unclear", "missing"]) {
     get(`#add-${kind}-item`)?.addEventListener("click", () => {
       if (!briefState) return;
+      if (briefState.requirements.length >= 200) {
+        if (briefError) {
+          briefError.textContent = "A brief can contain at most 200 requirements.";
+          briefError.hidden = false;
+        }
+        return;
+      }
       briefState.requirements.push(createManualRequirement(kind));
       renderAllBriefItems();
       updateBriefStatus();

@@ -128,7 +128,9 @@ test("create receives the complete analysis and renders returned brief with anal
   const createCall = calls.find(({ url }) => url === "/api/brief/create");
   assert.ok(createCall);
   assert.equal(createCall.options.method, "POST");
-  assert.deepEqual(JSON.parse(createCall.options.body), { ...analysisResponse, analysis_mode: "fallback" });
+  const createPayload = JSON.parse(createCall.options.body);
+  assert.deepEqual(Object.keys(createPayload).sort(), Object.keys(analysisResponse).sort());
+  assert.deepEqual(createPayload, { ...analysisResponse, analysis_mode: "fallback" });
   const brief = controller.getBriefState();
   assert.equal(brief.project_title, "Bakery website");
   assert.deepEqual(brief.original_analysis, { ...analysisResponse, analysis_mode: "fallback" });
@@ -144,9 +146,11 @@ test("AI analysis also calls brief create with the complete F2 result", async ()
   const createCall = calls.find(({ url }) => url === "/api/brief/create");
   assert.ok(createCall);
   const payload = JSON.parse(createCall.options.body);
+  assert.deepEqual(Object.keys(payload).sort(), Object.keys(analysisResponse).sort());
   assert.equal(payload.analysis_mode, "ai");
   assert.equal(payload.original_text, "Client input");
   assert.equal(controller.getBriefState().original_analysis.analysis_mode, "ai");
+  assert.equal(elements.get("#brief-confirmed-list").children[0].children[1].children[0].textContent, "AI");
 });
 
 test("requirements support manual add, text edit, category change, delete, source labels, and evidence", async () => {
@@ -154,8 +158,8 @@ test("requirements support manual add, text edit, category change, delete, sourc
   await startFallback(controller);
   const initial = controller.getBriefState();
   const firstConfirmed = elements.get("#brief-confirmed-list").children[0];
-  assert.equal(firstConfirmed.children[1].children[0].textContent, "fallback");
-  assert.equal(firstConfirmed.children[2].textContent, "Original evidence: The client requested online ordering.");
+  assert.equal(firstConfirmed.children[1].children[0].textContent, "Fallback");
+  assert.equal(firstConfirmed.children[3].textContent, "Original evidence: The client requested online ordering.");
 
   elements.get("#brief-title").value = "Bakery web launch";
   elements.get("#brief-title").dispatch("input");
@@ -172,15 +176,18 @@ test("requirements support manual add, text edit, category change, delete, sourc
   const manualRow = elements.get("#brief-confirmed-list").children.at(-1);
   manualRow.children[0].value = "Add pickup scheduling";
   manualRow.children[0].dispatch("input");
+  manualRow.children[2].value = "Ask whether weekend pickup is needed";
+  manualRow.children[2].dispatch("input");
   const categorySelect = manualRow.children.at(-1);
   categorySelect.value = "unclear";
   categorySelect.dispatch("change");
   edited = controller.getBriefState();
   const editedManual = edited.requirements.find((item) => item.id === manual.id);
   assert.equal(editedManual.requirement, "Add pickup scheduling");
+  assert.equal(editedManual.reason, "Ask whether weekend pickup is needed");
   assert.equal(editedManual.category, "unclear");
   assert.equal(editedManual.evidence, null);
-  assert.equal(elements.get("#brief-unclear-list").children.some((row) => row.children[1].children[0].textContent === "manual"), true);
+  assert.equal(elements.get("#brief-unclear-list").children.some((row) => row.children[1].children[0].textContent === "Manual"), true);
 
   const deleteRow = elements.get("#brief-confirmed-list").children[0];
   deleteRow.children[1].children[1].dispatch("click");
@@ -209,6 +216,8 @@ test("Save Changes sends the full brief and replaces state with normalized respo
   const validateCall = calls.find(({ url }) => url === "/api/brief/validate");
   assert.ok(validateCall);
   assert.equal(validateCall.options.method, "POST");
+  assert.deepEqual(Object.keys(submitted).sort(), ["original_analysis", "project_title", "requirements"]);
+  assert.deepEqual(Object.keys(submitted.requirements[0]).sort(), ["category", "evidence", "id", "original_requirement_id", "reason", "requirement", "source"]);
   assert.deepEqual(submitted, expectedSubmission);
   assert.ok(submitted.original_analysis);
   assert.equal(submitted.requirements.find((item) => item.source === "manual").evidence, null);
@@ -290,4 +299,84 @@ test("Clear removes analysis, brief, and original analysis state", async () => {
   assert.equal(elements.get("#brief-confirmed-list").children.length, 0);
   assert.equal(elements.get("#brief-original-analysis").textContent, "");
   assert.equal(controller.getBriefState(), null);
+});
+
+test("duplicate save clicks send only one validation request", async () => {
+  let resolveValidation;
+  let validationCalls = 0;
+  const { controller, elements } = makeController({
+    validateImpl: (options) => {
+      validationCalls += 1;
+      return new Promise((resolve) => { resolveValidation = () => resolve(response(200, JSON.parse(options.body))); });
+    },
+  });
+  await startFallback(controller);
+  elements.get("#save-brief-button").dispatch("click");
+  elements.get("#save-brief-button").dispatch("click");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(validationCalls, 1);
+  resolveValidation();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(elements.get("#brief-loading").hidden, true);
+});
+
+test("reset restores the AI analysis brief without rerunning analysis", async () => {
+  const { controller, elements, calls } = makeController({ analysisMode: "ai" });
+  await startFallback(controller);
+  const initial = controller.getBriefState();
+  elements.get("#brief-title").value = "Changed title";
+  elements.get("#brief-title").dispatch("input");
+  elements.get("#reset-brief-button").dispatch("click");
+  assert.deepEqual(controller.getBriefState(), initial);
+  assert.equal(calls.filter(({ url }) => url === "/api/brief/create").length, 1);
+  assert.equal(calls.filter(({ url }) => url === "/api/validate-analysis").length, 1);
+});
+
+test("stale create and validate responses cannot restore a cleared brief", async () => {
+  let resolveCreate;
+  let signalCreateStarted;
+  const createStarted = new Promise((resolve) => { signalCreateStarted = resolve; });
+  const createResult = new Promise((resolve) => { resolveCreate = resolve; });
+  const creating = makeController({ createImpl: () => { signalCreateStarted(); return createResult; } });
+  const createPending = startFallback(creating.controller);
+  await createStarted;
+  creating.controller.clear();
+  resolveCreate(response(200, makeInitialBrief({ ...analysisResponse, analysis_mode: "fallback" })));
+  await createPending;
+  assert.equal(creating.controller.getBriefState(), null);
+  assert.equal(creating.elements.get("#editable-brief").hidden, true);
+
+  let resolveValidation;
+  let signalValidationStarted;
+  const validationStarted = new Promise((resolve) => { signalValidationStarted = resolve; });
+  const validating = makeController({ validateImpl: () => new Promise((resolve) => {
+    resolveValidation = resolve;
+    signalValidationStarted();
+  }) });
+  await startFallback(validating.controller);
+  validating.elements.get("#save-brief-button").dispatch("click");
+  await validationStarted;
+  validating.controller.clear();
+  resolveValidation(response(200, makeInitialBrief({ ...analysisResponse, analysis_mode: "fallback" })));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(validating.controller.getBriefState(), null);
+  assert.equal(validating.elements.get("#editable-brief").hidden, true);
+});
+
+test("manual requirements stop at 200 and backend limit errors preserve edits", async () => {
+  const { controller, elements } = makeController({
+    validateImpl: () => response(400, { error: "project_title must be no more than 200 characters." }),
+  });
+  await startFallback(controller);
+  for (let index = 0; index < 196; index += 1) elements.get("#add-confirmed-item").dispatch("click");
+  assert.equal(controller.getBriefState().requirements.length, 200);
+  elements.get("#add-confirmed-item").dispatch("click");
+  assert.match(elements.get("#brief-error").textContent, /at most 200 requirements/);
+
+  elements.get("#brief-title").value = "Edited title remains after rejection";
+  elements.get("#brief-title").dispatch("input");
+  elements.get("#save-brief-button").dispatch("click");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(controller.getBriefState().project_title, "Edited title remains after rejection");
+  assert.match(elements.get("#brief-error").textContent, /200 characters/);
 });
