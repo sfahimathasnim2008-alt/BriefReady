@@ -53,6 +53,19 @@ export function createAnalysisController({
   timers = globalThis,
   timeoutOverrides = {},
   safeInputTokens = SAFE_MODEL_INPUT_TOKENS,
+  generateQuestionsImpl = async (requirements) => {
+    await Promise.resolve();
+    return requirements.map((item) => ({
+      requirement_id: item.id,
+      requirement_label: item.requirement,
+      source: item.source,
+      question: /budget/i.test(item.requirement)
+        ? "What is your expected project budget range?"
+        : /delivery area|location|region/i.test(item.requirement)
+          ? "Which locations should the delivery service cover?"
+          : `Could you share more detail about ${item.requirement}?`,
+    }));
+  },
   windowRef = globalThis.window,
   sessionStorageRef = globalThis.sessionStorage,
 }) {
@@ -75,6 +88,16 @@ export function createAnalysisController({
   const briefSaveButton = get("#save-brief-button");
   const briefResetButton = get("#reset-brief-button");
   const briefOriginalAnalysis = get("#brief-original-analysis");
+  const questionsGenerateButton = get("#generate-questions-button");
+  const questionsAddButton = get("#add-question-button");
+  const questionsList = get("#questions-list");
+  const questionsTotal = get("#questions-total-count");
+  const questionsSelected = get("#questions-selected-count");
+  const questionsHint = get("#questions-hint");
+  const questionsLoading = get("#questions-loading");
+  const questionsError = get("#questions-error");
+  const questionsEmpty = get("#questions-empty");
+  const questionsOutdated = get("#questions-outdated");
   const clearButton = get("#clear-button");
   const unresponsiveNotice = get("#unresponsive-notice");
   const restartButton = get("#restart-ai-button");
@@ -95,6 +118,14 @@ export function createAnalysisController({
   let briefRequestToken = 0;
   let briefRequestController = null;
   let manualRequirementCounter = 0;
+  let clarificationQuestions = [];
+  let clarificationQuestionCounter = 0;
+  let clarificationRequestToken = 0;
+  let clarificationGenerating = false;
+  let clarificationGenerated = false;
+  let clarificationNoCandidates = false;
+  let clarificationSnapshot = null;
+  let clarificationAreOutdated = false;
 
   function markEngineUnresponsive() {
     engineUnresponsive = true;
@@ -136,6 +167,235 @@ export function createAnalysisController({
 
   function copyBriefState(state) { return state ? cloneJson(state) : null; }
 
+  function briefFingerprint(state) {
+    if (!state) return null;
+    return JSON.stringify({
+      project_title: state.project_title,
+      requirements: state.requirements.map(({ id, requirement, category, reason }) => ({ id, requirement, category, reason })),
+    });
+  }
+
+  function hasCurrentValidatedBrief() {
+    return Boolean(briefValidated && briefState && savedBriefState
+      && briefFingerprint(briefState) === briefFingerprint(savedBriefState));
+  }
+
+  function updateClarificationState() {
+    const isReady = hasCurrentValidatedBrief();
+    if (questionsGenerateButton) questionsGenerateButton.disabled = !isReady || clarificationGenerating;
+    if (questionsAddButton) questionsAddButton.disabled = !isReady || clarificationGenerating;
+    if (questionsHint) {
+      questionsHint.textContent = clarificationGenerating
+        ? "Question generation is in progress."
+        : isReady
+          ? "Questions use the latest validated brief."
+          : "Save Changes to validate the current brief before generating questions.";
+    }
+    if (questionsTotal) questionsTotal.textContent = String(clarificationQuestions.length);
+    if (questionsSelected) questionsSelected.textContent = String(clarificationQuestions.filter((item) => item.selected).length);
+    if (questionsLoading) {
+      questionsLoading.hidden = !clarificationGenerating;
+      questionsLoading.textContent = clarificationGenerating ? "Generating clarification questions..." : "";
+    }
+    if (questionsError) questionsError.hidden = !questionsError.textContent;
+    if (questionsOutdated) questionsOutdated.hidden = !clarificationAreOutdated;
+    if (questionsEmpty) {
+      questionsEmpty.hidden = clarificationQuestions.length > 0;
+      if (!clarificationQuestions.length) {
+        questionsEmpty.textContent = !isReady
+          ? "Validate a brief to generate clarification questions."
+          : clarificationGenerated && clarificationNoCandidates
+            ? "There are no unclear or missing requirements to clarify."
+            : clarificationGenerated
+              ? "All questions were removed. Generate questions again or add a manual question."
+              : "Generate questions from the unclear and missing requirements in the validated brief.";
+      }
+    }
+  }
+
+  function resetClarificationQuestions() {
+    clarificationRequestToken += 1;
+    clarificationGenerating = false;
+    clarificationGenerated = false;
+    clarificationNoCandidates = false;
+    clarificationQuestions = [];
+    clarificationSnapshot = null;
+    clarificationAreOutdated = false;
+    if (questionsError) { questionsError.textContent = ""; questionsError.hidden = true; }
+    if (questionsList) questionsList.replaceChildren();
+    updateClarificationState();
+  }
+
+  function markClarificationQuestionsOutdatedIfNeeded() {
+    if (clarificationSnapshot && briefFingerprint(briefState) !== clarificationSnapshot) {
+      clarificationAreOutdated = true;
+      if (clarificationGenerating) {
+        clarificationRequestToken += 1;
+        clarificationGenerating = false;
+      }
+    }
+    updateClarificationState();
+  }
+
+  function renderClarificationQuestions() {
+    if (!questionsList) return;
+    questionsList.replaceChildren();
+    for (const question of clarificationQuestions) {
+      const card = documentRef.createElement("li");
+      card.className = "question-card";
+      const top = documentRef.createElement("div");
+      top.className = "question-card-top";
+      const selectLabel = documentRef.createElement("label");
+      selectLabel.className = "question-select-label";
+      const checkbox = documentRef.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.checked = question.selected;
+      checkbox.setAttribute("aria-label", "Select question for future sharing");
+      checkbox.addEventListener("change", () => {
+        question.selected = checkbox.checked;
+        updateClarificationState();
+      });
+      const selectText = documentRef.createElement("span");
+      selectText.textContent = "Select";
+      selectLabel.append(checkbox, selectText);
+      const source = documentRef.createElement("span");
+      source.className = "brief-source question-source";
+      source.textContent = question.edited && !question.manual
+        ? "Edited Draft"
+        : ({ ai: "AI", fallback: "Fallback", manual: "Manual" })[question.source] ?? "Manual";
+      top.append(selectLabel, source);
+      card.append(top);
+
+      const associated = documentRef.createElement("p");
+      associated.className = "question-requirement";
+      associated.textContent = question.requirement_label
+        ? `Associated requirement: ${question.requirement_label}`
+        : "No associated requirement";
+      card.append(associated);
+
+      if (question.manual) {
+        const requirementSelect = documentRef.createElement("select");
+        requirementSelect.className = "question-requirement-select";
+        requirementSelect.setAttribute("aria-label", "Associated unclear or missing requirement");
+        const none = documentRef.createElement("option");
+        none.value = "";
+        none.textContent = "No associated requirement";
+        requirementSelect.append(none);
+        for (const item of briefState?.requirements ?? []) {
+          if (!["unclear", "missing"].includes(item.category)) continue;
+          const option = documentRef.createElement("option");
+          option.value = item.id;
+          option.textContent = `${item.category}: ${item.requirement}`;
+          requirementSelect.append(option);
+        }
+        requirementSelect.value = question.requirement_id ?? "";
+        requirementSelect.addEventListener("change", () => {
+          const selected = briefState?.requirements.find((item) => item.id === requirementSelect.value);
+          question.requirement_id = selected?.id ?? null;
+          question.requirement_label = selected?.requirement ?? "";
+          associated.textContent = question.requirement_label
+            ? `Associated requirement: ${question.requirement_label}`
+            : "No associated requirement";
+        });
+        card.append(requirementSelect);
+      }
+
+      const input = documentRef.createElement("textarea");
+      input.className = "question-textarea";
+      input.rows = 3;
+      input.value = question.question;
+      input.setAttribute("aria-label", "Clarification question");
+      input.addEventListener("input", () => {
+        question.question = input.value;
+        question.edited = question.question !== question.original_question;
+        source.dataset.draft = String(question.edited && !question.manual);
+        source.textContent = question.edited && !question.manual
+          ? "Edited Draft"
+          : ({ ai: "AI", fallback: "Fallback", manual: "Manual" })[question.source] ?? "Manual";
+      });
+      card.append(input);
+
+      const remove = documentRef.createElement("button");
+      remove.className = "question-delete";
+      remove.type = "button";
+      remove.textContent = "Delete question";
+      remove.addEventListener("click", () => {
+        clarificationQuestions = clarificationQuestions.filter((item) => item.id !== question.id);
+        renderClarificationQuestions();
+        updateClarificationState();
+      });
+      card.append(remove);
+      questionsList.append(card);
+    }
+    updateClarificationState();
+  }
+
+  async function generateClarificationQuestions() {
+    if (!hasCurrentValidatedBrief() || clarificationGenerating) return;
+    const requestToken = ++clarificationRequestToken;
+    const fingerprint = briefFingerprint(briefState);
+    const requirements = copyBriefState(briefState.requirements.filter((item) => ["unclear", "missing"].includes(item.category)));
+    clarificationGenerating = true;
+    if (questionsError) { questionsError.textContent = ""; questionsError.hidden = true; }
+    updateClarificationState();
+    try {
+      const generated = await generateQuestionsImpl(requirements);
+      if (requestToken !== clarificationRequestToken || fingerprint !== briefFingerprint(briefState) || !hasCurrentValidatedBrief()) return;
+      if (!Array.isArray(generated)) throw new Error("Question generation returned an invalid result.");
+      clarificationQuestions = generated.map((item, index) => {
+        if (!item || typeof item.question !== "string") throw new Error("Question generation returned an invalid question.");
+        const requirement = requirements.find((entry) => entry.id === item.requirement_id);
+        return {
+          id: `generated-${requestToken}-${index + 1}`,
+          requirement_id: requirement?.id ?? null,
+          requirement_label: item.requirement_label ?? requirement?.requirement ?? "",
+          question: item.question,
+          original_question: item.question,
+          source: ["ai", "fallback", "manual"].includes(item.source) ? item.source : (requirement?.source ?? "manual"),
+          selected: true,
+          edited: false,
+          manual: false,
+        };
+      });
+      clarificationSnapshot = fingerprint;
+      clarificationAreOutdated = false;
+      clarificationGenerated = true;
+      clarificationNoCandidates = requirements.length === 0;
+      renderClarificationQuestions();
+    } catch (failure) {
+      if (requestToken !== clarificationRequestToken) return;
+      if (questionsError) {
+        questionsError.textContent = `Could not generate questions: ${failure.message || "Please try again."}`;
+        questionsError.hidden = false;
+      }
+    } finally {
+      if (requestToken === clarificationRequestToken) {
+        clarificationGenerating = false;
+        updateClarificationState();
+      }
+    }
+  }
+
+  function addManualQuestion() {
+    if (!hasCurrentValidatedBrief() || clarificationGenerating) return;
+    clarificationQuestionCounter += 1;
+    clarificationQuestions.push({
+      id: `manual-question-${clarificationQuestionCounter}`,
+      requirement_id: null,
+      requirement_label: "",
+      question: "",
+      original_question: "",
+      source: "manual",
+      selected: true,
+      edited: false,
+      manual: true,
+    });
+    clarificationGenerated = true;
+    clarificationNoCandidates = false;
+    renderClarificationQuestions();
+    questionsList?.lastElementChild?.querySelector("textarea")?.focus();
+  }
+
   function briefPayload(state) {
     return {
       project_title: state.project_title,
@@ -171,6 +431,7 @@ export function createAnalysisController({
     const edited = JSON.stringify(briefState) !== JSON.stringify(savedBriefState);
     briefStatus.textContent = edited ? "Unsaved Changes" : (briefValidated ? "Validated" : "Unsaved");
     briefStatus.dataset.edited = String(edited);
+    markClarificationQuestionsOutdatedIfNeeded();
   }
 
   function originalRequirementFor(requirement) {
@@ -437,6 +698,7 @@ export function createAnalysisController({
     savedBriefState = null;
     originalAnalysisState = null;
     briefValidated = false;
+    resetClarificationQuestions();
     if (briefSection) briefSection.hidden = true;
     if (briefTitleInput) briefTitleInput.value = "";
     if (briefOriginalAnalysis) briefOriginalAnalysis.textContent = "";
@@ -956,6 +1218,8 @@ export function createAnalysisController({
     });
   }
   briefSaveButton?.addEventListener("click", () => { void saveBrief(); });
+  questionsGenerateButton?.addEventListener("click", () => { void generateClarificationQuestions(); });
+  questionsAddButton?.addEventListener("click", addManualQuestion);
   briefResetButton?.addEventListener("click", () => {
     if (!originalBriefState) return;
     briefState = copyBriefState(originalBriefState);
@@ -970,6 +1234,7 @@ export function createAnalysisController({
     event.preventDefault();
     void submit();
   });
+  updateClarificationState();
   updateCount();
 
   return {
@@ -977,6 +1242,7 @@ export function createAnalysisController({
     submit,
     renderAnalysis,
     getBriefState: () => copyBriefState(briefState),
+    getClarificationQuestions: () => copyBriefState(clarificationQuestions),
     getEngineState: () => ({ engine, engineInitialization, activeGenerationPromise }),
   };
 }

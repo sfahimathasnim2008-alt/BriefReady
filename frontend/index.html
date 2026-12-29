@@ -128,6 +128,29 @@
           <button id="reset-brief-button" type="button">Reset to Analysis</button>
         </div>
       </section>
+
+      <section id="clarification-questions" class="clarification-questions" aria-labelledby="questions-heading">
+        <div class="questions-heading">
+          <div>
+            <p class="eyebrow">Next step</p>
+            <h2 id="questions-heading">Smart Clarification Questions</h2>
+          </div>
+          <div class="question-counts" aria-live="polite">
+            <span>Total <strong id="questions-total-count">0</strong></span>
+            <span>Selected <strong id="questions-selected-count">0</strong></span>
+          </div>
+        </div>
+        <p id="questions-hint" class="questions-hint">Save Changes to validate the current brief before generating questions.</p>
+        <p id="questions-outdated" class="questions-outdated" role="status" hidden>These questions are based on an earlier version of the brief. Validate the updated brief and generate questions again.</p>
+        <p id="questions-loading" class="brief-loading" role="status" aria-live="polite" hidden></p>
+        <p id="questions-error" class="brief-error" role="alert" hidden></p>
+        <p id="questions-empty" class="questions-empty">Validate a brief to generate clarification questions.</p>
+        <ul id="questions-list" class="questions-list" aria-label="Clarification questions"></ul>
+        <div class="questions-actions">
+          <button id="generate-questions-button" type="button" disabled>Generate Questions</button>
+          <button id="add-question-button" type="button" disabled>Add manual question</button>
+        </div>
+      </section>
     </div>
   </main>
 </body>
