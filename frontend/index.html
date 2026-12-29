@@ -113,17 +113,20 @@
           </div>
           <span id="brief-status" class="brief-status" aria-live="polite">Unsaved</span>
         </div>
-        <div class="brief-fields">
-          <label>Brief title<input id="brief-title" type="text" maxlength="160"></label>
-          <label>Project type<input id="brief-project-type" type="text" maxlength="160"></label>
-          <label class="brief-summary-label">Summary<textarea id="brief-summary" rows="4" maxlength="10000"></textarea></label>
-        </div>
+        <p id="brief-loading" class="brief-loading" role="status" aria-live="polite" hidden></p>
+        <p id="brief-error" class="brief-error" role="alert" hidden></p>
+        <label class="brief-title-field">Project title<input id="brief-title" type="text" maxlength="160"></label>
         <div class="brief-groups">
           <section class="brief-group confirmed"><h3>Confirmed</h3><ul id="brief-confirmed-list"></ul><button id="add-confirmed-item" type="button">Add confirmed item</button></section>
           <section class="brief-group unclear"><h3>Unclear</h3><ul id="brief-unclear-list"></ul><button id="add-unclear-item" type="button">Add unclear item</button></section>
           <section class="brief-group missing"><h3>Missing</h3><ul id="brief-missing-list"></ul><button id="add-missing-item" type="button">Add missing item</button></section>
         </div>
-        <button id="reset-brief-button" class="brief-reset" type="button">Reset to Analysis</button>
+        <details class="brief-original"><summary>Original analysis</summary><pre id="brief-original-analysis"></pre></details>
+        <p class="brief-disclaimer">Manual confirmation does not mean client approval. Edits are temporary in this session. Save Changes validates and updates the current brief.</p>
+        <div class="brief-actions">
+          <button id="save-brief-button" type="button">Save Changes</button>
+          <button id="reset-brief-button" type="button">Reset to Original Brief</button>
+        </div>
       </section>
     </div>
   </main>

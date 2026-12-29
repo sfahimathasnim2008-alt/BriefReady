@@ -13,7 +13,6 @@ class Element {
     this.listeners = new Map();
     this.attributes = {};
   }
-
   addEventListener(name, callback) { this.listeners.set(name, callback); }
   append(...children) { this.children.push(...children); }
   replaceChildren(...children) { this.children = children; }
@@ -33,12 +32,45 @@ const selectors = [
   '[data-empty="confirmed"]', "#confirmed-count", "#confirmed-label", "#unclear-list",
   '[data-empty="unclear"]', "#unclear-count", "#unclear-label", "#missing-list",
   '[data-empty="missing"]', "#missing-count", "#missing-label", "#editable-brief", "#brief-status",
-  "#brief-title", "#brief-project-type", "#brief-summary", "#brief-confirmed-list",
+  "#brief-title", "#brief-loading", "#brief-error", "#brief-original-analysis", "#brief-confirmed-list",
   "#brief-unclear-list", "#brief-missing-list", "#add-confirmed-item", "#add-unclear-item",
-  "#add-missing-item", "#reset-brief-button",
+  "#add-missing-item", "#save-brief-button", "#reset-brief-button",
 ];
 
-function makeController({ analysisMode = "fallback" } = {}) {
+const analysisResponse = {
+  original_text: "Build a bakery website with online ordering.",
+  analysis_mode: "fallback",
+  project_type: "Bakery website",
+  confirmed: [
+    { requirement: "Online ordering", evidence: "The client requested online ordering.", reason: null },
+    { requirement: "Product gallery", evidence: "Show products.", reason: null },
+  ],
+  unclear: [{ requirement: "Delivery area", evidence: "Delivery was mentioned.", reason: "Area is unspecified." }],
+  missing: [{ requirement: "Launch date", evidence: null, reason: null }],
+};
+
+function makeInitialBrief(originalAnalysis) {
+  const source = originalAnalysis.analysis_mode === "fallback" ? "fallback" : "ai";
+  const requirements = [];
+  for (const category of ["confirmed", "unclear", "missing"]) {
+    originalAnalysis[category].forEach((item, index) => requirements.push({
+      id: `${category}-${index + 1}`,
+      requirement: item.requirement,
+      category,
+      source,
+      original_requirement_id: `${category}-${index + 1}`,
+      evidence: item.evidence ?? null,
+      reason: item.reason ?? null,
+    }));
+  }
+  return { project_title: "Bakery website", original_analysis: structuredClone(originalAnalysis), requirements };
+}
+
+function response(status, body) {
+  return { ok: status >= 200 && status < 300, status, json: async () => body };
+}
+
+function makeController({ analysisMode = "fallback", createImpl, validateImpl } = {}) {
   const elements = new Map(selectors.map((selector) => [selector, new Element()]));
   const documentRef = {
     body: new Element(),
@@ -53,99 +85,202 @@ function makeController({ analysisMode = "fallback" } = {}) {
   documentRef.activeElement = documentRef.body;
   for (const element of elements.values()) element.ownerDocument = documentRef;
   elements.get("#request-form").querySelector = () => new Element();
-  const fallback = {
-    original_text: "Build a bakery website with online ordering.",
-    analysis_mode: "fallback",
-    project_type: "Bakery website",
-    confirmed: [{ requirement: "Online ordering" }, { requirement: "Product gallery" }],
-    unclear: [{ requirement: "Delivery area" }],
-    missing: [{ requirement: "Launch date" }],
-  };
+  const calls = [];
   const controller = createAnalysisController({
     documentRef,
     fetchImpl: async (url, options = {}) => {
-      if (url === "/api/analysis-config") return { ok: true, status: 200, json: async () => ({ model_id: MODEL_ID, system_prompt: "Analyze request.", json_schema: {} }) };
-      if (url === "/api/validate-analysis") {
-        const request = JSON.parse(options.body);
-        return { ok: true, status: 200, json: async () => ({ ...JSON.parse(JSON.stringify(fallback)), ...request.analysis, original_text: request.request_text, analysis_mode: "ai" }) };
+      calls.push({ url, options });
+      if (url === "/api/analysis-config") {
+        return response(200, { model_id: MODEL_ID, system_prompt: "Analyze request.", json_schema: {} });
       }
-      if (url === "/api/fallback-analysis") return { ok: true, status: 200, json: async () => fallback };
+      if (url === "/api/validate-analysis") {
+        const payload = JSON.parse(options.body);
+        return response(200, { ...payload.analysis, original_text: payload.request_text, analysis_mode: "ai" });
+      }
+      if (url === "/api/fallback-analysis") return response(200, { ...analysisResponse, analysis_mode: "fallback" });
+      if (url === "/api/brief/create") {
+        return createImpl ? createImpl(options) : response(200, makeInitialBrief(JSON.parse(options.body)));
+      }
+      if (url === "/api/brief/validate") {
+        return validateImpl ? validateImpl(options) : response(200, JSON.parse(options.body));
+      }
       throw new Error(`Unexpected endpoint ${url}`);
     },
     getGpu: () => analysisMode === "ai" ? ({ requestAdapter: async () => ({}) }) : null,
     loadWebLLM: async () => ({ CreateMLCEngine: async () => ({
       chat: { completions: { create: async () => ({ choices: [{ message: { content: JSON.stringify({
-        project_type: fallback.project_type,
-        confirmed: fallback.confirmed,
-        unclear: fallback.unclear,
-        missing: fallback.missing,
+        project_type: analysisResponse.project_type,
+        confirmed: analysisResponse.confirmed,
+        unclear: analysisResponse.unclear,
+        missing: analysisResponse.missing,
       }) } }] }) } },
     }) }),
     sessionStorageRef: null,
   });
-  return { controller, elements, fallback };
+  return { controller, elements, calls };
 }
 
-test("analysis populates a separate editable brief from fallback output", async () => {
-  const { controller, elements, fallback } = makeController();
-  await controller.submit("Client input");
-  assert.equal(elements.get("#analysis").hidden, false);
-  assert.equal(elements.get("#analysis-mode").textContent, "Rule-based fallback analysis");
-  assert.equal(elements.get("#editable-brief").hidden, false);
-  assert.deepEqual(controller.getBriefState(), {
-    title: "Bakery website Project Brief",
-    project_type: "Bakery website",
-    summary: fallback.original_text,
-    confirmed: ["Online ordering", "Product gallery"],
-    unclear: ["Delivery area"],
-    missing: ["Launch date"],
-  });
-  assert.equal(elements.get("#brief-status").textContent, "From analysis");
+function startFallback(controller) { return controller.submit("Client input"); }
+
+test("create receives the complete analysis and renders returned brief with analysis preserved", async () => {
+  const { controller, elements, calls } = makeController();
+  await startFallback(controller);
+  const createCall = calls.find(({ url }) => url === "/api/brief/create");
+  assert.ok(createCall);
+  assert.equal(createCall.options.method, "POST");
+  assert.deepEqual(JSON.parse(createCall.options.body), { ...analysisResponse, analysis_mode: "fallback" });
+  const brief = controller.getBriefState();
+  assert.equal(brief.project_title, "Bakery website");
+  assert.deepEqual(brief.original_analysis, { ...analysisResponse, analysis_mode: "fallback" });
+  assert.equal(elements.get("#brief-original-analysis").textContent, JSON.stringify(brief.original_analysis, null, 2));
+  assert.equal(elements.get("#brief-title").value, brief.project_title);
+  assert.equal(elements.get("#brief-status").textContent, "Unsaved");
 });
 
-test("AI analysis also populates the editable brief", async () => {
-  const { controller, elements } = makeController({ analysisMode: "ai" });
-  await controller.submit("Client input");
+test("AI analysis also calls brief create with the complete F2 result", async () => {
+  const { controller, calls, elements } = makeController({ analysisMode: "ai" });
+  await startFallback(controller);
   assert.equal(elements.get("#analysis-mode").textContent, "AI analysis");
-  assert.equal(elements.get("#editable-brief").hidden, false);
-  assert.equal(controller.getBriefState().confirmed[0], "Online ordering");
-  assert.equal(elements.get("#brief-status").textContent, "From analysis");
+  const createCall = calls.find(({ url }) => url === "/api/brief/create");
+  assert.ok(createCall);
+  const payload = JSON.parse(createCall.options.body);
+  assert.equal(payload.analysis_mode, "ai");
+  assert.equal(payload.original_text, "Client input");
+  assert.equal(controller.getBriefState().original_analysis.analysis_mode, "ai");
 });
 
-test("brief fields and item text are editable, and items can be added and removed", async () => {
+test("requirements support manual add, text edit, category change, delete, source labels, and evidence", async () => {
   const { controller, elements } = makeController();
-  await controller.submit("Client input");
-  const title = elements.get("#brief-title");
-  title.value = "Updated bakery brief";
-  title.dispatch("input");
-  const firstItem = elements.get("#brief-confirmed-list").children[0].children[0];
-  firstItem.value = "Online ordering and pickup";
-  firstItem.dispatch("input");
+  await startFallback(controller);
+  const initial = controller.getBriefState();
+  const firstConfirmed = elements.get("#brief-confirmed-list").children[0];
+  assert.equal(firstConfirmed.children[1].children[0].textContent, "fallback");
+  assert.equal(firstConfirmed.children[2].textContent, "Original evidence: The client requested online ordering.");
+
+  elements.get("#brief-title").value = "Bakery web launch";
+  elements.get("#brief-title").dispatch("input");
   elements.get("#add-confirmed-item").dispatch("click");
-  assert.equal(controller.getBriefState().confirmed.length, 3);
+  let edited = controller.getBriefState();
+  const manual = edited.requirements.find((item) => !initial.requirements.some((old) => old.id === item.id));
+  assert.ok(manual);
+  assert.equal(manual.source, "manual");
+  assert.equal(manual.original_requirement_id, null);
+  assert.equal(manual.evidence, null);
+  assert.equal(manual.reason, null);
+  assert.equal(new Set(edited.requirements.map((item) => item.id)).size, edited.requirements.length);
+
+  const manualRow = elements.get("#brief-confirmed-list").children.at(-1);
+  manualRow.children[0].value = "Add pickup scheduling";
+  manualRow.children[0].dispatch("input");
+  const categorySelect = manualRow.children.at(-1);
+  categorySelect.value = "unclear";
+  categorySelect.dispatch("change");
+  edited = controller.getBriefState();
+  const editedManual = edited.requirements.find((item) => item.id === manual.id);
+  assert.equal(editedManual.requirement, "Add pickup scheduling");
+  assert.equal(editedManual.category, "unclear");
+  assert.equal(editedManual.evidence, null);
+  assert.equal(elements.get("#brief-unclear-list").children.some((row) => row.children[1].children[0].textContent === "manual"), true);
+
+  const deleteRow = elements.get("#brief-confirmed-list").children[0];
+  deleteRow.children[1].children[1].dispatch("click");
+  assert.equal(controller.getBriefState().requirements.some((item) => item.id === initial.requirements[0].id), false);
   assert.equal(elements.get("#brief-status").textContent, "Edited");
-
-  const confirmedRows = elements.get("#brief-confirmed-list").children;
-  confirmedRows[1].children[1].dispatch("click");
-  assert.deepEqual(controller.getBriefState().confirmed, ["Online ordering and pickup", ""]);
-  assert.equal(controller.getBriefState().title, "Updated bakery brief");
 });
 
-test("Reset to Analysis restores the original generated brief", async () => {
-  const { controller, elements, fallback } = makeController();
-  await controller.submit("Client input");
-  elements.get("#brief-summary").value = "Edited summary";
-  elements.get("#brief-summary").dispatch("input");
+test("Save Changes sends the full brief and replaces state with normalized response", async () => {
+  let submitted;
+  const { controller, elements, calls } = makeController({
+    validateImpl: (options) => {
+      submitted = JSON.parse(options.body);
+      return response(200, { ...submitted, project_title: submitted.project_title.trim(), requirements: submitted.requirements.map((item) => ({ ...item, requirement: item.requirement.trim() })) });
+    },
+  });
+  await startFallback(controller);
+  elements.get("#brief-title").value = "  Final bakery brief  ";
+  elements.get("#brief-title").dispatch("input");
   elements.get("#add-missing-item").dispatch("click");
-  elements.get("#reset-brief-button").dispatch("click");
-  assert.equal(controller.getBriefState().summary, fallback.original_text);
-  assert.deepEqual(controller.getBriefState().missing, ["Launch date"]);
-  assert.equal(elements.get("#brief-status").textContent, "From analysis");
+  const manual = elements.get("#brief-missing-list").children.at(-1).children[0];
+  manual.value = "  Confirm launch date  ";
+  manual.dispatch("input");
+  const expectedSubmission = structuredClone(controller.getBriefState());
+  elements.get("#save-brief-button").dispatch("click");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const validateCall = calls.find(({ url }) => url === "/api/brief/validate");
+  assert.ok(validateCall);
+  assert.equal(validateCall.options.method, "POST");
+  assert.deepEqual(submitted, expectedSubmission);
+  assert.ok(submitted.original_analysis);
+  assert.equal(submitted.requirements.find((item) => item.source === "manual").evidence, null);
+  assert.equal(controller.getBriefState().project_title, "Final bakery brief");
+  assert.equal(controller.getBriefState().requirements.find((item) => item.source === "manual").requirement, "Confirm launch date");
+  assert.equal(elements.get("#brief-title").value, "Final bakery brief");
+  assert.equal(elements.get("#brief-status").textContent, "Unsaved");
 });
 
-test("Clear removes the analysis and editable brief state", async () => {
+test("create loading and errors are shown without hiding the analysis", async () => {
+  let resolveCreate;
+  const createPromise = new Promise((resolve) => { resolveCreate = resolve; });
+  let resolveCreateStarted;
+  const createStarted = new Promise((resolve) => { resolveCreateStarted = resolve; });
+  const { controller, elements } = makeController({ createImpl: () => {
+    resolveCreateStarted();
+    return createPromise;
+  } });
+  const pending = startFallback(controller);
+  try {
+    await createStarted;
+    assert.equal(elements.get("#brief-loading").hidden, false);
+    assert.match(elements.get("#brief-loading").textContent, /Creating editable brief/);
+  } finally {
+    resolveCreate(response(503, { error: "Brief service unavailable" }));
+    await pending;
+  }
+  assert.equal(elements.get("#analysis").hidden, false);
+  assert.equal(elements.get("#brief-error").hidden, false);
+  assert.match(elements.get("#brief-error").textContent, /Brief service unavailable/);
+  assert.equal(elements.get("#brief-loading").hidden, true);
+});
+
+test("validation loading and errors preserve edits, then reset restores original created brief", async () => {
+  let validationCalls = 0;
+  let resolveFirstValidation;
+  const { controller, elements } = makeController({
+    validateImpl: (options) => {
+      validationCalls += 1;
+      const body = JSON.parse(options.body);
+      if (validationCalls === 1) return new Promise((resolve) => { resolveFirstValidation = () => resolve(response(422, { error: "Please clarify this requirement." })); });
+      return response(200, { ...body, project_title: "Normalized title" });
+    },
+  });
+  await startFallback(controller);
+  const initial = controller.getBriefState();
+  elements.get("#brief-title").value = "Edited title";
+  elements.get("#brief-title").dispatch("input");
+  elements.get("#add-missing-item").dispatch("click");
+  const addedInput = elements.get("#brief-missing-list").children.at(-1).children[0];
+  addedInput.value = "Client approval";
+  addedInput.dispatch("input");
+  elements.get("#save-brief-button").dispatch("click");
+  assert.equal(elements.get("#brief-loading").hidden, false);
+  assert.match(elements.get("#brief-loading").textContent, /Validating changes/);
+  resolveFirstValidation();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(elements.get("#brief-loading").hidden, true);
+  assert.equal(elements.get("#brief-error").hidden, false);
+  assert.equal(controller.getBriefState().project_title, "Edited title");
+  assert.equal(controller.getBriefState().requirements.at(-1).requirement, "Client approval");
+
+  elements.get("#save-brief-button").dispatch("click");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(controller.getBriefState().project_title, "Normalized title");
+  elements.get("#reset-brief-button").dispatch("click");
+  assert.deepEqual(controller.getBriefState(), initial);
+});
+
+test("Clear removes analysis, brief, and original analysis state", async () => {
   const { controller, elements } = makeController();
-  await controller.submit("Client input");
+  await startFallback(controller);
   elements.get("#brief-title").value = "Edited title";
   elements.get("#brief-title").dispatch("input");
   controller.clear();
@@ -153,5 +288,6 @@ test("Clear removes the analysis and editable brief state", async () => {
   assert.equal(elements.get("#editable-brief").hidden, true);
   assert.equal(elements.get("#brief-title").value, "");
   assert.equal(elements.get("#brief-confirmed-list").children.length, 0);
+  assert.equal(elements.get("#brief-original-analysis").textContent, "");
   assert.equal(controller.getBriefState(), null);
 });

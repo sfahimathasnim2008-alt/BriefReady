@@ -9,6 +9,8 @@ const DEFAULT_TIMEOUTS = {
   generation: 90_000,
   validation: 20_000,
   fallback: 20_000,
+  briefCreate: 20_000,
+  briefValidate: 20_000,
   engineWait: 2_000,
   cleanup: 250,
 };
@@ -67,11 +69,12 @@ export function createAnalysisController({
   const analysis = get("#analysis");
   const briefSection = get("#editable-brief");
   const briefStatus = get("#brief-status");
-  const briefFields = {
-    title: get("#brief-title"),
-    project_type: get("#brief-project-type"),
-    summary: get("#brief-summary"),
-  };
+  const briefTitleInput = get("#brief-title");
+  const briefLoading = get("#brief-loading");
+  const briefError = get("#brief-error");
+  const briefSaveButton = get("#save-brief-button");
+  const briefResetButton = get("#reset-brief-button");
+  const briefOriginalAnalysis = get("#brief-original-analysis");
   const clearButton = get("#clear-button");
   const unresponsiveNotice = get("#unresponsive-notice");
   const restartButton = get("#restart-ai-button");
@@ -85,7 +88,12 @@ export function createAnalysisController({
   let activeTask = null;
   let engineUnresponsive = false;
   let briefState = null;
-  let analysisBriefState = null;
+  let originalBriefState = null;
+  let savedBriefState = null;
+  let originalAnalysisState = null;
+  let briefRequestToken = 0;
+  let briefRequestController = null;
+  let manualRequirementCounter = 0;
 
   function markEngineUnresponsive() {
     engineUnresponsive = true;
@@ -121,93 +129,257 @@ export function createAnalysisController({
     resetBriefState();
   }
 
-  function copyBriefState(state) {
-    return state ? {
-      title: state.title,
-      project_type: state.project_type,
-      summary: state.summary,
-      confirmed: [...state.confirmed],
-      unclear: [...state.unclear],
-      missing: [...state.missing],
-    } : null;
+  function cloneJson(value) {
+    return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+  }
+
+  function copyBriefState(state) { return state ? cloneJson(state) : null; }
+
+  function briefHasValidShape(value) {
+    return Boolean(value && typeof value === "object"
+      && typeof value.project_title === "string"
+      && value.original_analysis && typeof value.original_analysis === "object"
+      && Array.isArray(value.requirements)
+      && value.requirements.every((item) => item && typeof item.id === "string"
+        && typeof item.requirement === "string"
+        && ["confirmed", "unclear", "missing"].includes(item.category)
+        && ["ai", "fallback", "manual"].includes(item.source)
+        && (typeof item.original_requirement_id === "string" || item.original_requirement_id === null)
+        && (typeof item.evidence === "string" || item.evidence === null)
+        && (typeof item.reason === "string" || item.reason === null)));
   }
 
   function updateBriefStatus() {
     if (!briefState || !briefStatus) return;
-    const edited = JSON.stringify(briefState) !== JSON.stringify(analysisBriefState);
-    briefStatus.textContent = edited ? "Edited" : "From analysis";
+    const edited = JSON.stringify(briefState) !== JSON.stringify(savedBriefState);
+    briefStatus.textContent = edited ? "Edited" : "Unsaved";
     briefStatus.dataset.edited = String(edited);
   }
 
-  function renderBriefItems(kind) {
-    const list = get(`#brief-${kind}-list`);
+  function updateBriefBusy(isBusy, text = "") {
+    if (briefLoading) {
+      briefLoading.textContent = text;
+      briefLoading.hidden = !isBusy;
+    }
+    if (briefSaveButton) briefSaveButton.disabled = isBusy || !briefState;
+    if (briefTitleInput) briefTitleInput.disabled = isBusy;
+    if (briefResetButton) briefResetButton.disabled = isBusy || !originalBriefState;
+    for (const kind of ["confirmed", "unclear", "missing"]) {
+      const addButton = get(`#add-${kind}-item`);
+      if (addButton) addButton.disabled = isBusy;
+    }
+    if (briefState) renderAllBriefItems();
+  }
+
+  function renderBriefItems(category) {
+    const list = get(`#brief-${category}-list`);
     if (!list || !briefState) return;
     list.replaceChildren();
-    briefState[kind].forEach((text, index) => {
+    briefState.requirements.forEach((requirement, index) => {
+      if (requirement.category !== category) return;
       const row = documentRef.createElement("li");
       row.className = "brief-item-row";
       const input = documentRef.createElement("input");
       input.className = "brief-item-input";
       input.type = "text";
-      input.value = text;
-      input.setAttribute("aria-label", `${kind} item ${index + 1}`);
+      input.value = requirement.requirement;
+      input.setAttribute("aria-label", `${category} requirement`);
       input.addEventListener("input", () => {
-        briefState[kind][index] = input.value;
+        briefState.requirements[index].requirement = input.value;
         updateBriefStatus();
       });
+      const meta = documentRef.createElement("div");
+      meta.className = "brief-item-meta";
+      const source = documentRef.createElement("span");
+      source.className = "brief-source";
+      source.textContent = requirement.source;
+      meta.append(source);
       const remove = documentRef.createElement("button");
       remove.className = "brief-remove";
       remove.type = "button";
-      remove.textContent = "Remove";
-      remove.setAttribute("aria-label", `Remove ${kind} item ${index + 1}`);
+      remove.textContent = "Delete";
+      remove.setAttribute("aria-label", `Delete ${category} requirement`);
+      remove.disabled = Boolean(briefSaveButton?.disabled);
       remove.addEventListener("click", () => {
-        briefState[kind].splice(index, 1);
-        renderBriefItems(kind);
+        briefState.requirements.splice(index, 1);
+        renderAllBriefItems();
         updateBriefStatus();
       });
-      row.append(input, remove);
+      meta.append(remove);
+      row.append(input, meta);
+      if (requirement.evidence) {
+        const evidence = documentRef.createElement("p");
+        evidence.className = "brief-evidence";
+        evidence.textContent = `Original evidence: ${requirement.evidence}`;
+        row.append(evidence);
+      }
+      const categorySelect = documentRef.createElement("select");
+      categorySelect.className = "brief-category";
+      categorySelect.setAttribute("aria-label", "Requirement category");
+      for (const optionValue of ["confirmed", "unclear", "missing"]) {
+        const option = documentRef.createElement("option");
+        option.value = optionValue;
+        option.textContent = optionValue;
+        option.selected = optionValue === requirement.category;
+        categorySelect.append(option);
+      }
+      categorySelect.value = requirement.category;
+      categorySelect.disabled = Boolean(briefSaveButton?.disabled);
+      categorySelect.addEventListener("change", () => {
+        briefState.requirements[index].category = categorySelect.value;
+        renderAllBriefItems();
+        updateBriefStatus();
+      });
+      row.append(categorySelect);
+      input.disabled = Boolean(briefSaveButton?.disabled);
       list.append(row);
     });
+  }
+
+  function renderAllBriefItems() {
+    for (const category of ["confirmed", "unclear", "missing"]) renderBriefItems(category);
   }
 
   function renderBrief() {
     if (!briefState || !briefSection) return;
     briefSection.hidden = false;
-    for (const field of Object.keys(briefFields)) {
-      if (briefFields[field]) briefFields[field].value = briefState[field];
-    }
-    for (const kind of ["confirmed", "unclear", "missing"]) renderBriefItems(kind);
+    if (briefTitleInput) briefTitleInput.value = briefState.project_title;
+    if (briefOriginalAnalysis) briefOriginalAnalysis.textContent = JSON.stringify(originalAnalysisState, null, 2);
+    renderAllBriefItems();
     updateBriefStatus();
+    updateBriefBusy(false);
   }
 
-  function populateBrief(data) {
-    const projectType = typeof data?.project_type === "string" ? data.project_type : "Project";
-    const state = {
-      title: `${projectType} Project Brief`,
-      project_type: projectType,
-      summary: data?.original_text ?? "",
-      confirmed: (Array.isArray(data?.confirmed) ? data.confirmed : []).map((item) => typeof item === "string" ? item : item?.requirement ?? ""),
-      unclear: (Array.isArray(data?.unclear) ? data.unclear : []).map((item) => typeof item === "string" ? item : item?.requirement ?? ""),
-      missing: (Array.isArray(data?.missing) ? data.missing : []).map((item) => typeof item === "string" ? item : item?.requirement ?? ""),
+  function unwrapBrief(responseData) {
+    const candidate = responseData?.brief && typeof responseData.brief === "object" ? responseData.brief : responseData;
+    if (!briefHasValidShape(candidate)) throw new Error("The server returned an invalid editable brief.");
+    const brief = copyBriefState(candidate);
+    brief.original_analysis = copyBriefState(originalAnalysisState);
+    return brief;
+  }
+
+  async function populateBrief(data) {
+    if (!briefSection) return;
+    briefRequestController?.abort();
+    const requestToken = ++briefRequestToken;
+    const controller = new AbortController();
+    briefRequestController = controller;
+    const requestTask = { controller };
+    originalAnalysisState = copyBriefState(data);
+    briefSection.hidden = false;
+    briefState = null;
+    originalBriefState = null;
+    savedBriefState = null;
+    if (briefError) { briefError.textContent = ""; briefError.hidden = true; }
+    if (briefStatus) briefStatus.textContent = "Loading";
+    updateBriefBusy(true, "Creating editable brief...");
+    try {
+      const created = await fetchJson(
+        "/api/brief/create",
+        { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) },
+        requestTask,
+        timeout.briefCreate ?? timeout.validation,
+        "Creating the editable brief timed out.",
+      );
+      if (requestToken !== briefRequestToken) return;
+      briefState = unwrapBrief(created);
+      originalBriefState = copyBriefState(briefState);
+      savedBriefState = copyBriefState(briefState);
+      renderBrief();
+    } catch (failure) {
+      if (requestToken !== briefRequestToken) return;
+      if (briefStatus) briefStatus.textContent = "Unavailable";
+      if (briefError) {
+        briefError.textContent = `Could not create editable brief: ${failure.message || "Please try again."}`;
+        briefError.hidden = false;
+      }
+      updateBriefBusy(false);
+    } finally {
+      if (requestToken === briefRequestToken) briefRequestController = null;
+    }
+  }
+
+  async function saveBrief() {
+    if (!briefState || briefSaveButton?.disabled) return;
+    briefRequestController?.abort();
+    const requestToken = ++briefRequestToken;
+    const controller = new AbortController();
+    briefRequestController = controller;
+    const requestTask = { controller };
+    const submittedBrief = copyBriefState(briefState);
+    if (briefError) { briefError.textContent = ""; briefError.hidden = true; }
+    updateBriefBusy(true, "Validating changes...");
+    try {
+      const validated = await fetchJson(
+        "/api/brief/validate",
+        { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(submittedBrief) },
+        requestTask,
+        timeout.briefValidate ?? timeout.validation,
+        "Validating the editable brief timed out.",
+      );
+      if (requestToken !== briefRequestToken) return;
+      const normalized = unwrapBrief(validated);
+      briefState = normalized;
+      savedBriefState = copyBriefState(normalized);
+      renderBrief();
+      if (briefError) briefError.hidden = true;
+    } catch (failure) {
+      if (requestToken !== briefRequestToken) return;
+      if (briefError) {
+        briefError.textContent = `Could not save changes: ${failure.message || "Please try again."}`;
+        briefError.hidden = false;
+      }
+      updateBriefBusy(false);
+      renderAllBriefItems();
+      updateBriefStatus();
+    } finally {
+      if (requestToken === briefRequestToken) briefRequestController = null;
+    }
+  }
+
+  function createManualRequirement(category) {
+    const existingIds = new Set(briefState.requirements.map((item) => item.id));
+    let id;
+    do {
+      manualRequirementCounter += 1;
+      try {
+        id = globalThis.crypto?.randomUUID?.();
+      } catch {}
+      if (!id) id = `manual-${Date.now()}-${manualRequirementCounter}-${Math.random().toString(36).slice(2, 8)}`;
+    } while (existingIds.has(id));
+    return {
+      id,
+      requirement: "",
+      category,
+      source: "manual",
+      original_requirement_id: null,
+      evidence: null,
+      reason: null,
     };
-    analysisBriefState = copyBriefState(state);
-    briefState = copyBriefState(state);
-    renderBrief();
   }
 
   function resetBriefState() {
+    briefRequestToken += 1;
+    briefRequestController?.abort();
+    briefRequestController = null;
     briefState = null;
-    analysisBriefState = null;
+    originalBriefState = null;
+    savedBriefState = null;
+    originalAnalysisState = null;
     if (briefSection) briefSection.hidden = true;
-    for (const field of Object.values(briefFields)) if (field) field.value = "";
-    for (const kind of ["confirmed", "unclear", "missing"]) {
-      const list = get(`#brief-${kind}-list`);
+    if (briefTitleInput) briefTitleInput.value = "";
+    if (briefOriginalAnalysis) briefOriginalAnalysis.textContent = "";
+    if (briefError) { briefError.textContent = ""; briefError.hidden = true; }
+    if (briefLoading) { briefLoading.textContent = ""; briefLoading.hidden = true; }
+    for (const category of ["confirmed", "unclear", "missing"]) {
+      const list = get(`#brief-${category}-list`);
       if (list) list.replaceChildren();
     }
     if (briefStatus) {
-      briefStatus.textContent = "From analysis";
+      briefStatus.textContent = "Unsaved";
       briefStatus.dataset.edited = "false";
     }
+    updateBriefBusy(false);
   }
 
   function setLoading(text, progress = null) {
@@ -381,7 +553,7 @@ export function createAnalysisController({
     }
   }
 
-  function renderAnalysis(data, note = "") {
+  async function renderAnalysis(data, note = "") {
     original.textContent = data?.original_text ?? "";
     const isFallback = data?.analysis_mode === "fallback";
     analysis.dataset.mode = isFallback ? "fallback" : "ai";
@@ -396,7 +568,7 @@ export function createAnalysisController({
       noteElement.hidden = !note;
     }
     analysis.hidden = false;
-    populateBrief(data);
+    await populateBrief(data);
   }
 
   function isCurrent(task) {
@@ -619,7 +791,7 @@ export function createAnalysisController({
 
       const validated = await generateAndValidate(requestText, config, model, task);
       if (!isCurrent(task)) return;
-      if (validated) renderAnalysis(validated);
+      if (validated) await renderAnalysis(validated);
     } catch (failure) {
       if (!isCurrent(task)) return;
       if (engineUnresponsive) fallbackNote = "The AI engine became unresponsive. Rule-based fallback results are being used.";
@@ -631,7 +803,7 @@ export function createAnalysisController({
       }
       try {
         const fallback = await getFallbackAnalysis(requestText, task, fallbackNote);
-        if (isCurrent(task)) renderAnalysis(fallback, fallbackNote);
+        if (isCurrent(task)) await renderAnalysis(fallback, fallbackNote);
       } catch (fallbackFailure) {
         if (!isCurrent(task)) return;
         error.textContent = `Analysis failed: ${fallbackFailure.message || "Please try again."}`;
@@ -689,27 +861,27 @@ export function createAnalysisController({
   }
 
   message.addEventListener("input", updateCount);
-  for (const field of Object.keys(briefFields)) {
-    briefFields[field]?.addEventListener("input", () => {
-      if (!briefState) return;
-      briefState[field] = briefFields[field].value;
-      updateBriefStatus();
-    });
-  }
+  briefTitleInput?.addEventListener("input", () => {
+    if (!briefState) return;
+    briefState.project_title = briefTitleInput.value;
+    updateBriefStatus();
+  });
   for (const kind of ["confirmed", "unclear", "missing"]) {
     get(`#add-${kind}-item`)?.addEventListener("click", () => {
       if (!briefState) return;
-      briefState[kind].push("");
-      renderBriefItems(kind);
+      briefState.requirements.push(createManualRequirement(kind));
+      renderAllBriefItems();
       updateBriefStatus();
       const list = get(`#brief-${kind}-list`);
       const lastRow = list?.children?.[list.children.length - 1];
       lastRow?.querySelector("input")?.focus();
     });
   }
-  get("#reset-brief-button")?.addEventListener("click", () => {
-    if (!analysisBriefState) return;
-    briefState = copyBriefState(analysisBriefState);
+  briefSaveButton?.addEventListener("click", () => { void saveBrief(); });
+  briefResetButton?.addEventListener("click", () => {
+    if (!originalBriefState) return;
+    briefState = copyBriefState(originalBriefState);
+    if (briefError) { briefError.textContent = ""; briefError.hidden = true; }
     renderBrief();
   });
   form.addEventListener("reset", (event) => {

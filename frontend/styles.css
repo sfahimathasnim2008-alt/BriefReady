@@ -272,7 +272,7 @@ h2 svg, #loading {
   background: #fff;
 }
 
-.brief-heading, .brief-fields {
+.brief-heading {
   display: grid;
   gap: 0.85rem;
 }
@@ -300,20 +300,16 @@ h2 svg, #loading {
   color: #885500;
 }
 
-.brief-fields {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  margin-top: 1rem;
-}
-
-.brief-fields label {
+.brief-title-field {
   display: grid;
   gap: 0.35rem;
+  margin-top: 1rem;
   color: #344944;
   font-size: 0.9rem;
   font-weight: 650;
 }
 
-.brief-fields input, .brief-fields textarea, .brief-item-input {
+.brief-title-field input, .brief-item-input, .brief-category {
   width: 100%;
   min-width: 0;
   padding: 0.65rem 0.75rem;
@@ -325,12 +321,21 @@ h2 svg, #loading {
   font-weight: 400;
 }
 
-.brief-summary-label {
-  grid-column: 1 / -1;
+.brief-loading, .brief-error {
+  margin-top: 0.8rem;
+  font-size: 0.9rem;
 }
 
-.brief-fields textarea {
-  resize: vertical;
+.brief-loading {
+  color: var(--muted);
+}
+
+.brief-error {
+  padding: 0.65rem 0.8rem;
+  border-left: 3px solid #bd4540;
+  border-radius: 0.35rem;
+  background: #fff7f6;
+  color: #782f2c;
 }
 
 .brief-groups {
@@ -361,13 +366,36 @@ h2 svg, #loading {
 }
 
 .brief-item-row {
-  display: flex;
-  align-items: start;
+  display: grid;
   gap: 0.4rem;
 }
 
 .brief-item-input {
-  flex: 1;
+  grid-column: 1 / 2;
+}
+
+.brief-item-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.brief-source {
+  padding: 0.2rem 0.5rem;
+  border-radius: 999px;
+  background: #e8efec;
+  color: #38534a;
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: lowercase;
+}
+
+.brief-evidence {
+  margin: 0;
+  color: #435652;
+  font-size: 0.82rem;
+  white-space: pre-wrap;
 }
 
 .brief-remove {
@@ -375,8 +403,45 @@ h2 svg, #loading {
   padding: 0.4rem 0.65rem;
 }
 
-.brief-reset {
+.brief-original, .brief-disclaimer {
   margin-top: 1rem;
+}
+
+.brief-original summary {
+  cursor: pointer;
+  font-weight: 650;
+}
+
+.brief-original pre {
+  max-height: 18rem;
+  overflow: auto;
+  padding: 0.8rem;
+  border-radius: 0.5rem;
+  background: #f4f7f5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.brief-disclaimer {
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
+.brief-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  margin-top: 0.9rem;
+}
+
+#save-brief-button {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+#editable-brief [hidden] {
+  display: none;
 }
 
 #editable-brief[hidden] {
@@ -491,13 +556,6 @@ h2 svg, #loading {
 }
 
 @media (max-width: 32rem) {
-  .brief-fields {
-    grid-template-columns: 1fr;
-  }
-
-  .brief-summary-label {
-    grid-column: auto;
-  }
 }
 
 @media (max-width: 32rem) {
