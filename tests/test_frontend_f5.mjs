@@ -172,6 +172,110 @@ test("authenticated fetch adds bearer tokens and expires sessions on unauthorize
   assert.equal(expired, 1);
 });
 
+test("all ten protected F5 API paths receive bearer authorization through the adapter", async () => {
+  const protectedPaths = [
+    ["GET", "/api/auth/me"], ["GET", "/api/analysis-config"], ["GET", "/api/questions/config"],
+    ["POST", "/api/analyze"], ["POST", "/api/validate-analysis"], ["POST", "/api/fallback-analysis"],
+    ["POST", "/api/brief/create"], ["POST", "/api/brief/validate"], ["POST", "/api/questions/validate"],
+    ["POST", "/api/questions/fallback"],
+  ];
+  const observed = [];
+  const authFetch = createAuthenticatedFetch(async (url, options) => {
+    observed.push([options.method, url, options.headers.get("Authorization")]);
+    return httpResponse(200, {});
+  }, adapter({ getIdToken: async () => "all-endpoints-token" }));
+  for (const [method, path] of protectedPaths) await authFetch(path, { method });
+  assert.deepEqual(observed, protectedPaths.map(([method, path]) => [method, path, "Bearer all-endpoints-token"]));
+});
+
+function httpResponse(status, body) {
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    json: async () => body,
+    clone() { return httpResponse(status, body); },
+  };
+}
+
+test("TOKEN_EXPIRED forces one refresh and retries once with the refreshed bearer token", async () => {
+  const tokenRequests = [];
+  const capturedHeaders = [];
+  let calls = 0;
+  let expired = 0;
+  const authFetch = createAuthenticatedFetch(async (_url, options) => {
+    calls += 1;
+    capturedHeaders.push(options.headers.get("Authorization"));
+    return calls === 1
+      ? httpResponse(401, { error: "Session expired.", code: "TOKEN_EXPIRED" })
+      : httpResponse(200, { ok: true });
+  }, adapter({
+    getIdToken: async (forceRefresh = false) => {
+      tokenRequests.push(forceRefresh);
+      return forceRefresh ? "fresh-token" : "stale-token";
+    },
+  }), async () => { expired += 1; });
+
+  const result = await authFetch("/api/analysis-config", { method: "GET" });
+  assert.equal(result.status, 200);
+  assert.deepEqual(tokenRequests, [false, true]);
+  assert.deepEqual(capturedHeaders, ["Bearer stale-token", "Bearer fresh-token"]);
+  assert.equal(calls, 2);
+  assert.equal(expired, 0);
+});
+
+test("TOKEN_EXPIRED has one retry maximum and expires after a second 401", async () => {
+  let calls = 0;
+  let forcedRefreshes = 0;
+  let expired = 0;
+  const authFetch = createAuthenticatedFetch(async () => {
+    calls += 1;
+    return httpResponse(401, { error: "Session expired.", code: "TOKEN_EXPIRED" });
+  }, adapter({ getIdToken: async (force = false) => { if (force) forcedRefreshes += 1; return "token"; } }), async () => { expired += 1; });
+  const result = await authFetch("/api/questions/config");
+  assert.equal(result.status, 401);
+  assert.equal(calls, 2);
+  assert.equal(forcedRefreshes, 1);
+  assert.equal(expired, 1);
+});
+
+test("AUTH_UNAVAILABLE shows a temporary message and keeps the restored user signed in", async () => {
+  const dom = createDom();
+  let expired = 0;
+  const user = { uid: "u503", email: "still-signed-in@example.com" };
+  const authAdapter = adapter({ restoreSession: async () => user, getIdToken: async () => "valid-token" });
+  let controller;
+  const authFetch = createAuthenticatedFetch(async (url, options) => {
+    assert.equal(url, "/api/auth/me");
+    assert.equal(options.headers.get("Authorization"), "Bearer valid-token");
+    return httpResponse(503, { error: "Authentication service unavailable.", code: "AUTH_UNAVAILABLE" });
+  }, authAdapter, async () => { expired += 1; }, () => controller?.showServiceError());
+  controller = createAuthController({ documentRef: dom.documentRef, authAdapter, authenticatedFetch: authFetch, storage: dom.storage, matchMedia: dom.matchMedia });
+  await controller.ready;
+  assert.equal(controller.getUser().uid, "u503");
+  assert.equal(dom.elements.get("#workspace").hidden, false);
+  assert.match(dom.elements.get("#auth-banner").textContent, /temporarily unavailable/);
+  assert.equal(expired, 0);
+});
+
+test("auth identity accepts a null email without hiding the authenticated workspace", async () => {
+  const dom = createDom();
+  const user = { uid: "verified-user-id", email: "old@example.com" };
+  const authAdapter = adapter({ restoreSession: async () => user, getIdToken: async () => "id-token" });
+  let path;
+  const authFetch = createAuthenticatedFetch(async (url, options) => {
+    path = url;
+    assert.equal(options.method, "GET");
+    assert.equal(options.headers.get("Authorization"), "Bearer id-token");
+    return httpResponse(200, { uid: "verified-user-id", email: null });
+  }, authAdapter);
+  const controller = createAuthController({ documentRef: dom.documentRef, authAdapter, authenticatedFetch: authFetch, storage: dom.storage, matchMedia: dom.matchMedia });
+  await controller.ready;
+  assert.equal(path, "/api/auth/me");
+  assert.equal(controller.getUser().email, null);
+  assert.equal(dom.elements.get("#auth-user-email").textContent, "");
+  assert.equal(dom.elements.get("#workspace").hidden, false);
+});
+
 test("theme follows system preference and saves explicit user selection", () => {
   const dom = createDom(null, true);
   createAuthController({ documentRef: dom.documentRef, authAdapter: adapter(), storage: dom.storage, matchMedia: dom.matchMedia });

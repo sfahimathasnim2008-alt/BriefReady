@@ -36,7 +36,7 @@ export function createFirebaseAuthAdapter({ auth, api }) {
     login: (email, password) => signInWithEmailAndPassword(auth, email, password),
     logout: () => signOut(auth),
     restoreSession: async () => auth.currentUser ?? null,
-    getIdToken: async () => auth.currentUser?.getIdToken() ?? null,
+    getIdToken: async (forceRefresh = false) => auth.currentUser?.getIdToken(forceRefresh) ?? null,
     onAuthStateChanged: (callback) => onAuthStateChanged(auth, callback),
   };
 }
@@ -60,18 +60,39 @@ export function createUnconfiguredAuthAdapter(message = "Firebase Auth is not co
   };
 }
 
-export function createAuthenticatedFetch(fetchImpl, authAdapter, onUnauthorized = () => {}) {
+async function responseError(response) {
+  try { return await (response.clone?.() ?? response).json(); } catch { return {}; }
+}
+
+export function createAuthenticatedFetch(fetchImpl, authAdapter, onUnauthorized = () => {}, onServiceUnavailable = () => {}) {
   return async (url, options = {}) => {
     const headers = new Headers(options.headers ?? {});
     const token = await authAdapter?.getIdToken?.();
     if (token) headers.set("Authorization", `Bearer ${token}`);
-    const response = await fetchImpl(url, { ...options, headers });
-    if (response.status === 401 || response.status === 419) await onUnauthorized();
+    let response = await fetchImpl(url, { ...options, headers });
+    if (response.status === 401) {
+      const payload = await responseError(response);
+      if (payload.code === "TOKEN_EXPIRED") {
+        try {
+          const refreshedToken = await authAdapter?.getIdToken?.(true);
+          if (refreshedToken) {
+            const retryHeaders = new Headers(options.headers ?? {});
+            retryHeaders.set("Authorization", `Bearer ${refreshedToken}`);
+            response = await fetchImpl(url, { ...options, headers: retryHeaders });
+          }
+        } catch {}
+      }
+      if (response.status === 401) await onUnauthorized(payload);
+    }
+    if (response.status === 503) {
+      const payload = await responseError(response);
+      if (payload.code === "AUTH_UNAVAILABLE") await onServiceUnavailable(payload);
+    }
     return response;
   };
 }
 
-export function createAuthController({ documentRef, authAdapter, storage, matchMedia = globalThis.matchMedia, onSessionChange = () => {} }) {
+export function createAuthController({ documentRef, authAdapter, authenticatedFetch, storage, matchMedia = globalThis.matchMedia, onSessionChange = () => {} }) {
   if (!storage) {
     try { storage = globalThis.localStorage; } catch {}
   }
@@ -135,7 +156,7 @@ export function createAuthController({ documentRef, authAdapter, storage, matchM
     button.textContent = name === "login" ? "Logging in…" : "Creating account…";
     try {
       const result = await authAdapter[name](values.email, values.password);
-      await applyUser(result?.user ?? result);
+      await verifyAndApply(result?.user ?? result);
     } catch (failure) {
       showBanner(failure?.message || "Authentication failed. Check your details and try again.");
     } finally {
@@ -189,10 +210,33 @@ export function createAuthController({ documentRef, authAdapter, storage, matchM
     showForm("login");
     showBanner("Your session expired. Log in again to continue.");
   };
-  const ready = Promise.resolve(authAdapter.restoreSession()).then(applyUser).catch((failure) => {
+  const verifyAndApply = async (candidate) => {
+    if (!candidate || !authenticatedFetch) return applyUser(candidate);
+    try {
+      const response = await authenticatedFetch("/api/auth/me", { method: "GET" });
+      if (response.status === 503) {
+        showBanner("Authentication service is temporarily unavailable. Your session is still active; please try again shortly.");
+        return applyUser(candidate);
+      }
+      if (!response.ok) return applyUser(null);
+      const identity = await response.json();
+      return applyUser({ ...candidate, uid: identity.uid, email: identity.email ?? null });
+    } catch {
+      showBanner("Could not verify your session right now. Please try again shortly.");
+      return applyUser(candidate);
+    }
+  };
+  const restoreAndVerifySession = async () => verifyAndApply(await authAdapter.restoreSession());
+  const ready = Promise.resolve().then(restoreAndVerifySession).catch((failure) => {
     showBanner(failure?.message || "Could not restore your session. Please log in.");
     return applyUser(null);
   });
   const unsubscribe = authAdapter.onAuthStateChanged?.((nextUser) => { void applyUser(nextUser); });
-  return { ready, expireSession, getUser: () => user, destroy: () => unsubscribe?.() };
+  return {
+    ready,
+    expireSession,
+    showServiceError: () => showBanner("Authentication service is temporarily unavailable. Your session is still active; please try again shortly."),
+    getUser: () => user,
+    destroy: () => unsubscribe?.(),
+  };
 }

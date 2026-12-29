@@ -1482,11 +1482,17 @@ if (typeof document !== "undefined") {
     }
     let analysisController = null;
     let authController = null;
-    const authenticatedFetch = createAuthenticatedFetch((...args) => fetch(...args), authAdapter, () => authController?.expireSession());
+    const authenticatedFetch = createAuthenticatedFetch(
+      (...args) => fetch(...args),
+      authAdapter,
+      () => authController?.expireSession(),
+      () => authController?.showServiceError(),
+    );
     analysisController = createAnalysisController({ documentRef: document, fetchImpl: authenticatedFetch });
     authController = createAuthController({
       documentRef: document,
       authAdapter,
+      authenticatedFetch,
       onSessionChange: () => analysisController?.clear(),
     });
   })();
