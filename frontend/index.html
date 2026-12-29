@@ -57,6 +57,10 @@
           </div>
         </fieldset>
         <p id="loading" role="status" aria-live="polite"></p>
+        <div id="unresponsive-notice" class="engine-notice" role="status" aria-live="polite" hidden>
+          <p>The AI engine became unresponsive. Rule-based fallback results are being used.</p>
+          <button id="restart-ai-button" type="button">Restart AI</button>
+        </div>
         <progress id="loading-progress" max="100" value="0" aria-label="Model download progress" hidden></progress>
         <button id="clear-button" type="reset">Clear</button>
       </form>

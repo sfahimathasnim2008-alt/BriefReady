@@ -51,6 +51,8 @@ export function createAnalysisController({
   timers = globalThis,
   timeoutOverrides = {},
   safeInputTokens = SAFE_MODEL_INPUT_TOKENS,
+  windowRef = globalThis.window,
+  sessionStorageRef = globalThis.sessionStorage,
 }) {
   const timeout = { ...DEFAULT_TIMEOUTS, ...timeoutOverrides };
   const get = (selector) => documentRef.querySelector(selector);
@@ -64,6 +66,9 @@ export function createAnalysisController({
   const loadingProgress = get("#loading-progress");
   const analysis = get("#analysis");
   const clearButton = get("#clear-button");
+  const unresponsiveNotice = get("#unresponsive-notice");
+  const restartButton = get("#restart-ai-button");
+  const pendingRequestKey = "briefready_pending_request";
 
   let configPromise = null;
   let engineInitialization = null;
@@ -71,6 +76,25 @@ export function createAnalysisController({
   let activeGenerationPromise = null;
   let requestToken = 0;
   let activeTask = null;
+  let engineUnresponsive = false;
+
+  function markEngineUnresponsive() {
+    engineUnresponsive = true;
+    if (unresponsiveNotice) unresponsiveNotice.hidden = false;
+  }
+
+  if (sessionStorageRef) {
+    const pendingRequest = sessionStorageRef.getItem(pendingRequestKey);
+    if (pendingRequest !== null) {
+      message.value = pendingRequest;
+      sessionStorageRef.removeItem(pendingRequestKey);
+      updateCount();
+    }
+  }
+  restartButton?.addEventListener("click", () => {
+    if (sessionStorageRef) sessionStorageRef.setItem(pendingRequestKey, message.value);
+    windowRef?.location?.reload();
+  });
 
   function updateCount() {
     count.textContent = `${message.value.length.toLocaleString("en-US")} / 10,000`;
@@ -177,6 +201,7 @@ export function createAnalysisController({
       try {
         await withTimeout(previous.done, timeout.engineWait, "A previous model initialization is still settling.");
       } catch (failure) {
+        if (failure instanceof TimeoutError) markEngineUnresponsive();
         throw failure;
       }
       if (!isCurrent(task)) return null;
@@ -225,6 +250,7 @@ export function createAnalysisController({
       );
     } catch (failure) {
       record.cancelled = true;
+      if (failure instanceof TimeoutError) markEngineUnresponsive();
       throw failure;
     }
   }
@@ -284,7 +310,7 @@ export function createAnalysisController({
         throw new MalformedOutputError(`${path} must be a plain object.`);
       }
       for (const key of schema.required ?? []) {
-        if (!Object.hasOwn(value, key)) throw new MalformedOutputError(`${path}.${key} is required.`);
+        if (!Object.prototype.hasOwnProperty.call(value, key)) throw new MalformedOutputError(`${path}.${key} is required.`);
       }
       for (const [key, fieldValue] of Object.entries(value)) {
         const fieldSchema = schema.properties?.[key];
@@ -376,6 +402,7 @@ export function createAnalysisController({
       await withTimeout(previous.done, timeout.engineWait, "The local AI engine is still finishing an earlier request.");
     } catch (failure) {
       if (!isCurrent(task)) return;
+      if (failure instanceof TimeoutError) markEngineUnresponsive();
       throw failure;
     }
   }
@@ -430,7 +457,10 @@ export function createAnalysisController({
           "Local AI generation timed out.",
           () => safelyInterrupt(engine),
         );
-      } catch (failure) { throw failure; }
+      } catch (failure) {
+        if (failure instanceof TimeoutError) markEngineUnresponsive();
+        throw failure;
+      }
       if (!isCurrent(task)) return null;
 
       try {
@@ -455,8 +485,11 @@ export function createAnalysisController({
   }
 
   async function runAnalysis(requestText, task) {
-    let fallbackNote = "Local AI analysis was unavailable; showing rule-based fallback results.";
+    let fallbackNote = engineUnresponsive
+      ? "The AI engine became unresponsive. Rule-based fallback results are being used."
+      : "Local AI analysis was unavailable; showing rule-based fallback results.";
     try {
+      if (engineUnresponsive) throw new Error(fallbackNote);
       setLoading("Preparing local AI analysis...");
       const config = await getAnalysisConfig(task);
       if (!isCurrent(task)) return;
@@ -489,7 +522,8 @@ export function createAnalysisController({
       if (validated) renderAnalysis(validated);
     } catch (failure) {
       if (!isCurrent(task)) return;
-      if (failure instanceof TimeoutError) fallbackNote = failure.message;
+      if (engineUnresponsive) fallbackNote = "The AI engine became unresponsive. Rule-based fallback results are being used.";
+      else if (failure instanceof TimeoutError) fallbackNote = failure.message;
       else if (failure instanceof ValidationRejectionError || failure instanceof MalformedOutputError) fallbackNote = failure.message;
       else if (failure instanceof OversizedPromptError) fallbackNote = `This request is too large for the safe local AI input budget. ${failure.message} Rule-based fallback was used.`;
       else if (failure?.message && fallbackNote === "Local AI analysis was unavailable; showing rule-based fallback results.") {

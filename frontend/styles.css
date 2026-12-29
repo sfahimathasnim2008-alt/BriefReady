@@ -139,6 +139,26 @@ button:disabled, textarea:disabled {
   margin-top: 0.75rem;
 }
 
+.engine-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-top: 0.75rem;
+  padding: 0.75rem;
+  border-radius: 0.5rem;
+  background: #fff2dc;
+  color: #654710;
+}
+
+.engine-notice p {
+  margin: 0;
+}
+
+.engine-notice[hidden] {
+  display: none;
+}
+
 #loading-progress {
   display: block;
   width: 100%;
