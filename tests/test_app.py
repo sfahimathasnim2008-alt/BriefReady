@@ -1,11 +1,12 @@
 import unittest
 
-from backend.app import FRONTEND_DIR, app
+from backend.app import FRONTEND_DIR
+from tests.auth_fixtures import authenticated_client
 
 
 class AppTests(unittest.TestCase):
     def setUp(self):
-        self.client = app.test_client()
+        self.client = authenticated_client(self)
 
     def assert_invalid_request(self, response):
         self.assertEqual(response.status_code, 400)
