@@ -269,7 +269,10 @@ class FirestoreProjectStore:
                 return None
             document = project.to_dict()
             state = review_state(json.loads(document["payload"]), document.get("review_versions", {}))
-            query = responses.order_by("created_at", direction=firestore.Query.DESCENDING).order_by("__name__")
+            # Match Firestore's default document-ID direction so pagination
+            # works with the built-in descending created_at index.
+            newest = firestore.Query.DESCENDING
+            query = responses.order_by("created_at", direction=newest).order_by("__name__", direction=newest)
             if after:
                 cursor = responses.document(after).get(transaction=transaction, timeout=_TIMEOUT)
                 if not cursor.exists:

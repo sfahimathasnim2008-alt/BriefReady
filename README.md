@@ -13,7 +13,7 @@ platform for freelancers and clients.
 
 ## Development Status
 
-Phase 0 - Project Setup
+F1–F8 are integrated. F9 covers final integration and deployment verification.
 
 ## F5 backend authentication
 
@@ -270,3 +270,41 @@ F8 requires no new paid features. Review records remain in a project
 subcollection for history, and the API stops serving them when a project is
 deleted. There is no automatic Firestore cleanup of deleted-project
 subcollections. Keep token and answer bodies out of proxy or analytics logs.
+
+## F9 deployment checks
+
+- Run the Flask app as `backend.app:app` behind a production WSGI server and
+  HTTPS. The development command is for localhost. The repository does not
+  currently configure a production WSGI dependency or a host start command.
+  For a Render deployment, install a pinned Gunicorn version alongside
+  `backend/requirements.txt` and set the start command to
+  `gunicorn --bind 0.0.0.0:$PORT backend.app:app`. Use `/api/health`
+  for process health and verify Firebase and Firestore separately.
+  [Render Flask deployment guide](https://render.com/docs/deploy-flask)
+- Set `FIREBASE_PROJECT_ID=briefready-963b9` on the host and leave both
+  emulator variables unset. Supply authorized ADC through the hosting
+  environment. Keep credential files and secrets outside the repository.
+  Verify that the configured identity can read and write the default Firestore
+  database and that browser access to the project, share lookup, and response
+  paths is denied by Security Rules.
+  [Application Default Credentials](https://cloud.google.com/docs/authentication/provide-credentials-adc)
+  [Firestore Security Rules](https://firebase.google.com/docs/firestore/security/get-started)
+- Confirm Firebase email/password registration, login and session restoration
+  on the deployed origin. The Firebase web configuration identifies the
+  Firebase project. Firestore access depends on IAM, Security Rules and the
+  server's owner checks.
+  [Firebase API keys](https://firebase.google.com/docs/projects/api-keys)
+- Generate share links on the HTTPS origin that clients will open. The link
+  uses that origin and keeps the token in the fragment. Confirm the proxy
+  forwards `/share` and same-origin `/api/` requests and omits credentials,
+  request bodies and response bodies from logs.
+- Confirm the default descending `created_at` index is available for
+  `client_responses`. F9 uses the default descending document ID tie-breaker
+  to page through responses with equal timestamps.
+  [Firestore index ordering](https://firebase.google.com/docs/firestore/query-data/index-overview)
+- Run WebLLM on a supported browser with WebGPU using representative website,
+  commerce, mobile, management and IoT requests. Compare the output with the
+  submitted text and check that uncertainty, negation and missing details are
+  preserved. Also test a device without WebGPU to confirm fallback remains
+  available. Browser fixtures verify the integration with a deterministic
+  model response. They cannot measure the actual model's accuracy.
