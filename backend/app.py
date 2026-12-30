@@ -7,6 +7,7 @@ from .analysis import ANALYSIS_JSON_SCHEMA, MODEL_ID, SYSTEM_PROMPT
 from .auth import require_authentication
 from .brief import MAX_ANALYSIS_BODY_BYTES, MAX_BRIEF_BODY_BYTES, create_brief, validate_brief
 from .fallback import build_fallback_analysis
+from .projects import create_projects_blueprint
 from .questions import (
     QUESTIONS_JSON_SCHEMA,
     QUESTIONS_SYSTEM_PROMPT,
@@ -192,3 +193,6 @@ def validate_questions_endpoint():
     except ValueError as error:
         return jsonify(error=str(error)), 400
     return jsonify(result)
+
+
+app.register_blueprint(create_projects_blueprint(validate_request_text))
