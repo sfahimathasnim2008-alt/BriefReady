@@ -1,3 +1,4 @@
+import { createShareDialog } from "./share-dialog.js";
 import { AuthError, StaleAuthRequestError, createAuthenticatedFetch, createAuthController, createLiveFirebaseAuthAdapter, createUnconfiguredAuthAdapter } from "./auth.js";
 
 export const WEBLLM_CDN = "https://cdn.jsdelivr.net/npm/@mlc-ai/web-llm@0.2.89/+esm";
@@ -179,6 +180,18 @@ export function createApiProjectsRepository({ authenticatedFetch, authAdapter, g
     }
     return payload;
   };
+  async function shareRequest(session, id, method) {
+    const value = await request(session, `${projectPath(id)}/share`, {
+      method, signal: AbortSignal.timeout(20_000),
+    });
+    assertCurrent(session);
+    if (!["inactive", "active", "expired", "revoked"].includes(value?.status)
+      || (method === "POST" && (value.status !== "active" || typeof value.token !== "string"
+        || !/^[A-Za-z0-9_-]{43}$/.test(value.token)))) {
+      throw new Error("The server returned an invalid sharing status.");
+    }
+    return value;
+  }
   const fromFull = (value) => {
     projectPath(value.id);
     const { requirements, original_analysis } = value.brief;
@@ -235,6 +248,9 @@ export function createApiProjectsRepository({ authenticatedFetch, authAdapter, g
       if (updating && value.id !== input.id) throw new Error("Project not found.");
       return fromFull(value);
     },
+    getShareStatus: (session, id) => shareRequest(session, id, "GET"),
+    generateShare: (session, id) => shareRequest(session, id, "POST"),
+    revokeShare: (session, id) => shareRequest(session, id, "DELETE"),
     async delete(session, id) {
       assertCurrent(session);
       const result = await request(session, projectPath(id), { method: "DELETE" });
@@ -287,6 +303,8 @@ export function createSavedProjectsController({ documentRef, repository, analysi
       && current.sessionGeneration === snapshot.sessionGeneration);
   }
 
+  const shareDialog = createShareDialog({ documentRef, repository, sessionIsCurrent: snapshotIsCurrent });
+
   function showStatus(message, kind = "") {
     status.textContent = message;
     status.dataset.state = kind;
@@ -311,6 +329,7 @@ export function createSavedProjectsController({ documentRef, repository, analysi
   function clearPrivateState(snapshot = activeSession) {
     loadingToken += 1;
     actionToken += 1;
+    shareDialog?.reset();
     if (snapshot) repository.clearSession(snapshot);
     projects = [];
     activeProjectId = null;
@@ -348,7 +367,9 @@ export function createSavedProjectsController({ documentRef, repository, analysi
       details.append(title, dates);
       const actions = documentRef.createElement("div");
       actions.className = "saved-project-actions";
-      for (const [action, label] of [["open", "Open"], ["edit", "Edit"], ["delete", "Delete"]]) {
+      const buttons = [["open", "Open"], ["edit", "Edit"], ["delete", "Delete"]];
+      if (shareDialog && repository.getShareStatus) buttons.push(["share", "Share"]);
+      for (const [action, label] of buttons) {
         const button = documentRef.createElement("button");
         button.type = "button";
         button.textContent = label;
@@ -358,7 +379,8 @@ export function createSavedProjectsController({ documentRef, repository, analysi
           if (!snapshotIsCurrent(owner) || saveButton.disabled) return;
           if (action === "open") void openProject(project.id);
           else if (action === "edit") openEditDialog(project);
-          else openDeleteDialog(project);
+          else if (action === "delete") openDeleteDialog(project);
+          else shareDialog.open(project.id, owner, button);
         });
         actions.append(button);
       }

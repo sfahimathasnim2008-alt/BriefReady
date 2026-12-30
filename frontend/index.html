@@ -228,5 +228,21 @@
       </div>
     </div>
   </dialog>
+  <dialog id="share-dialog" class="project-dialog" aria-labelledby="share-heading" aria-describedby="share-description" hidden>
+    <div class="project-dialog-card">
+      <h2 id="share-heading">Share saved project</h2>
+      <p id="share-description">The link shows the saved project title and selected questions. Later saves update what clients see.</p>
+      <p id="share-status" role="status"></p>
+      <p id="share-error" class="brief-error" role="alert" hidden></p>
+      <input id="share-link" type="text" aria-label="Client sharing link" readonly autocomplete="off" spellcheck="false" hidden>
+      <div class="project-dialog-actions">
+        <button id="share-close" type="button">Close</button>
+        <button id="share-generate" type="button" disabled>Generate Share Link</button>
+        <button id="share-copy" type="button" hidden>Copy Link</button>
+        <button id="share-revoke" type="button" hidden>Revoke Link</button>
+      </div>
+      <p class="share-hint">Links expire seven days after generation. Copy the new link before closing. Replacing a link revokes the previous one.</p>
+    </div>
+  </dialog>
 </body>
 </html>

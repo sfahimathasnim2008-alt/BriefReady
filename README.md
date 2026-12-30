@@ -107,3 +107,77 @@ metadata and the document path under Firestore's document and field limits.
 Run backend tests with `python -m unittest discover` and the existing browser
 logic tests with `node --test tests/test_frontend_*.mjs`. F6 tests use mocked
 Firebase verification and isolated storage.
+
+## F7 client sharing links
+
+In **Saved Projects**, choose **Share** on a saved project, then **Generate
+Share Link** and **Copy Link**. The link opens a standalone page without a
+Firebase login. It shows the project title and selected question text, in the
+saved order. It supports both themes and shows an empty state when nothing is
+selected. Further saves update what the link shows.
+
+A link expires seven days after generation. Each project has one current link.
+**Replace Link** revokes the previous link and generates a new one. **Revoke
+Link** disables the current link immediately for new requests. Deleting the
+project also disables the link.
+
+### API contract
+
+| Method and route | Authentication | Success |
+| --- | --- | --- |
+| `GET /api/projects/{id}/share` | F5 bearer token for project owner | `200 {"status":"active","expires_at":"2026-12-31T10:00:00.000000Z"}` |
+| `POST /api/projects/{id}/share` | F5 bearer token for project owner | `201` with the same fields and the newly generated `token` |
+| `DELETE /api/projects/{id}/share` | F5 bearer token for project owner | `200` with status and expiration after revocation |
+| `GET /share` | Public | `200` with the client page |
+| `POST /api/shared-projects/resolve` | Public | `200 {"project_title":"Bakery website","questions":["When should the website launch?"]}` |
+
+The management routes take no request body. Status is `inactive`, `active`,
+`expired`, or `revoked`. An inactive project has `expires_at: null`.
+The existing F5 authentication errors still apply. A missing, malformed, or
+other-account project ID returns `404 {"error":"Project not found."}`.
+Storage unavailability returns `503 {"error":"Project storage unavailable."}`.
+
+A generated client URL has the form `/share#<token>`. The page exchanges the
+fragment by sending `Content-Type: application/json` and exactly
+`{"token":"<43-character URL-safe token>"}` to the public resolve endpoint.
+The endpoint accepts a body of up to 1 KiB. A malformed or unknown link
+returns `404` with code `SHARE_INVALID`. Expired links return `410` with
+`SHARE_EXPIRED`, and rotated, revoked, or deleted-project links return `410`
+with `SHARE_REVOKED`. These errors include a human-readable `error` field.
+The public response contains only the title and an array of question strings.
+
+### Privacy and storage
+
+Each token has 256 bits of randomness. Firestore stores its SHA-256 digest,
+an internal project reference, and project-side link status. The raw token is
+returned to the owner only on generation and remains available for copying
+until the dialog closes. If the original link is lost, replace it. Anyone with
+the current link can read the shared content. Revocation cannot recover
+content already viewed or copied.
+
+The fragment stays out of HTTP request URLs. Serve the application over HTTPS
+and keep request bodies, response bodies, authorization headers, and client
+URLs out of proxy, application, and analytics logs. Share API responses use
+`Cache-Control: no-store`. The public page sets a no-referrer policy.
+
+Use the existing Firestore ADC setup. Verify Security Rules deny browser
+access to both `project_share_links/{digest}` and the existing owner paths.
+Firestore retains the hash lookup documents so it can distinguish revoked and
+expired links from unknown links. There is no automatic cleanup or paid TTL
+feature. Only the current project version determines the public response.
+
+### Live browser smoke test
+
+1. Start Flask from the F7 worktree with the existing environment and ADC.
+   Set `FIREBASE_PROJECT_ID=briefready-963b9`. For example, run
+   `python -m flask --app backend.app run --host 127.0.0.1 --port 8010`.
+2. In a test account, save a project with both selected and unselected
+   questions. Use **Share**, generate a link, and copy it. Open it in a private
+   browser window. Check that only the title and selected question text
+   appear, including on mobile and in both themes.
+3. Update the saved selection and reload the public page. Replace the link
+   and verify the original shows as revoked. Open the replacement, then revoke
+   it and reload. Check a link with no selected questions as well.
+4. Switch owner accounts during a pending action and verify the old account's
+   sharing dialog and link are cleared. Automated tests cover the seven-day
+   expiry boundary without writing live data or changing the clock.

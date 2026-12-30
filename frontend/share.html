@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Shared project · BriefReady</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/share.js"></script>
+</head>
+<body>
+  <header class="site-nav">
+    <span class="brand">BriefReady</span>
+    <button id="theme-toggle" type="button" aria-pressed="false">Dark mode</button>
+  </header>
+  <main class="panel client-share" aria-labelledby="client-title">
+    <h1 id="client-title">Shared project</h1>
+    <p id="client-status" role="status">Loading shared project…</p>
+    <button id="client-retry" type="button" hidden>Try again</button>
+    <section id="client-questions" aria-labelledby="client-questions-heading" hidden>
+      <h2 id="client-questions-heading">Clarification questions</h2>
+      <ol id="client-question-list"></ol>
+    </section>
+    <noscript>Enable JavaScript to open the shared project.</noscript>
+  </main>
+</body>
+</html>
