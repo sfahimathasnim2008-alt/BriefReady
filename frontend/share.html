@@ -19,7 +19,12 @@
     <button id="client-retry" type="button" hidden>Try again</button>
     <section id="client-questions" aria-labelledby="client-questions-heading" hidden>
       <h2 id="client-questions-heading">Clarification questions</h2>
-      <ol id="client-question-list"></ol>
+      <p>Answer any questions you can. Leave the rest blank.</p>
+      <form id="client-response-form">
+        <ol id="client-question-list"></ol>
+        <button id="client-submit" type="submit" disabled>Submit Answers</button>
+        <p id="client-response-feedback" role="status"></p>
+      </form>
     </section>
     <noscript>Enable JavaScript to open the shared project.</noscript>
   </main>

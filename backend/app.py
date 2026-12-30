@@ -14,6 +14,7 @@ from .questions import (
     build_fallback_questions,
     validate_ai_questions,
 )
+from .responses import responses
 from .sharing import sharing
 from .validator import AnalysisValidationError, validate_analysis
 
@@ -199,6 +200,7 @@ def validate_questions_endpoint():
 app.register_blueprint(create_projects_blueprint(validate_request_text))
 
 app.register_blueprint(sharing)
+app.register_blueprint(responses)
 
 
 @app.get("/share")

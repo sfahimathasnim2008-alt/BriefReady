@@ -244,5 +244,18 @@
       <p class="share-hint">Links expire seven days after generation. Copy the new link before closing. Replacing a link revokes the previous one.</p>
     </div>
   </dialog>
+  <dialog id="response-review-dialog" class="project-dialog response-review-dialog" aria-labelledby="response-review-heading" hidden>
+    <div class="project-dialog-card">
+      <h2 id="response-review-heading">Client responses</h2>
+      <p id="response-review-counts"></p>
+      <p id="response-review-status" role="status"></p>
+      <ul id="response-review-list" class="response-review-list"></ul>
+      <div class="response-review-actions">
+        <button id="response-review-reload" type="button">Refresh</button>
+        <button id="response-review-more" type="button" hidden>Load more</button>
+        <button id="response-review-close" type="button">Close</button>
+      </div>
+    </div>
+  </dialog>
 </body>
 </html>

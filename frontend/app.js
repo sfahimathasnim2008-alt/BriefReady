@@ -1,3 +1,4 @@
+import { createResponseReview } from "./response-review.js";
 import { createShareDialog } from "./share-dialog.js";
 import { AuthError, StaleAuthRequestError, createAuthenticatedFetch, createAuthController, createLiveFirebaseAuthAdapter, createUnconfiguredAuthAdapter } from "./auth.js";
 
@@ -170,7 +171,7 @@ export function createApiProjectsRepository({ authenticatedFetch, authAdapter, g
   };
   const request = async (session, url, options = {}) => {
     assertCurrent(session);
-    const response = await authenticatedFetch(url, { ...options, headers: { "Content-Type": "application/json" } });
+    const response = await authenticatedFetch(url, { ...options, headers: { "Content-Type": "application/json", ...options.headers } });
     assertCurrent(session);
     const payload = await response.json();
     // Parsing JSON is asynchronous too; never let its result cross a session boundary.
@@ -243,6 +244,7 @@ export function createApiProjectsRepository({ authenticatedFetch, authAdapter, g
       const value = await request(session, updating ? projectPath(input.id) : "/api/projects", {
         method: updating ? "PUT" : "POST",
         body: projectBody(input),
+        headers: updating && input.updatedAt ? { "If-Match": `"${input.updatedAt}"` } : {},
       });
       assertCurrent(session);
       if (updating && value.id !== input.id) throw new Error("Project not found.");
@@ -251,6 +253,20 @@ export function createApiProjectsRepository({ authenticatedFetch, authAdapter, g
     getShareStatus: (session, id) => shareRequest(session, id, "GET"),
     generateShare: (session, id) => shareRequest(session, id, "POST"),
     revokeShare: (session, id) => shareRequest(session, id, "DELETE"),
+    listClientResponses(session, id, after) {
+      const suffix = after ? `?after=${encodeURIComponent(after)}` : "";
+      return request(session, `${projectPath(id)}/responses${suffix}`, {
+        method: "GET", signal: AbortSignal.timeout(20_000),
+      });
+    },
+    decideClientAnswer(session, id, responseId, questionId, input) {
+      if (![responseId, questionId].every(key => typeof key === "string" && /^[0-9a-f]{64}$/.test(key))) {
+        throw new Error("Response not found.");
+      }
+      return request(session, `${projectPath(id)}/responses/${responseId}/answers/${questionId}`, {
+        method: "PUT", body: JSON.stringify(input), signal: AbortSignal.timeout(20_000),
+      });
+    },
     async delete(session, id) {
       assertCurrent(session);
       const result = await request(session, projectPath(id), { method: "DELETE" });
@@ -280,6 +296,9 @@ export function createSavedProjectsController({ documentRef, repository, analysi
   let projects = [];
   let activeProjectId = null;
   let activeProjectTitle = "";
+  let activeProjectUpdatedAt = null;
+  let activeProjectBaseline = null;
+  let reviewRefresh = 0;
   let activeSession = null;
   let modalState = null;
   let modalReturnFocus = null;
@@ -305,10 +324,42 @@ export function createSavedProjectsController({ documentRef, repository, analysi
 
   const shareDialog = createShareDialog({ documentRef, repository, sessionIsCurrent: snapshotIsCurrent });
 
+  const responseReview = createResponseReview({
+    documentRef, repository, sessionIsCurrent: snapshotIsCurrent,
+    onProjectChanged(id) {
+      if (activeProjectId === id) void refreshReviewedProject(id);
+      void loadProjects(activeSession, { announce: false });
+    },
+  });
+
   function showStatus(message, kind = "") {
     status.textContent = message;
     status.dataset.state = kind;
     status.hidden = !message;
+  }
+
+  async function refreshReviewedProject(id) {
+    const snapshot = sessionSnapshot();
+    const refresh = ++reviewRefresh;
+    const action = actionToken;
+    const warn = () => showStatus("The saved brief changed. Reopen this project before saving again.", "error");
+    const stillCurrent = () => refresh === reviewRefresh && action === actionToken
+      && activeProjectId === id && snapshotIsCurrent(snapshot);
+    const draftMatches = () => JSON.stringify(analysisController.getProjectState()) === activeProjectBaseline;
+    if (!stillCurrent()) return;
+    if (!draftMatches()) { warn(); return; }
+    try {
+      const project = await repository.get(snapshot, id);
+      if (!stillCurrent()) return;
+      if (!project || !draftMatches()) { warn(); return; }
+      analysisController.restoreProjectState(project.state);
+      activeProjectUpdatedAt = project.updated_at;
+      activeProjectTitle = project.title;
+      activeProjectBaseline = JSON.stringify(analysisController.getProjectState());
+      showStatus("The open brief includes the approved changes.", "success");
+    } catch {
+      if (stillCurrent()) warn();
+    }
   }
 
   function closeDialog(restoreFocus = true) {
@@ -330,10 +381,13 @@ export function createSavedProjectsController({ documentRef, repository, analysi
     loadingToken += 1;
     actionToken += 1;
     shareDialog?.reset();
+    responseReview?.reset();
     if (snapshot) repository.clearSession(snapshot);
     projects = [];
     activeProjectId = null;
     activeProjectTitle = "";
+    activeProjectUpdatedAt = null;
+    activeProjectBaseline = null;
     activeSession = null;
     saveButton.disabled = false;
     confirmButton.disabled = false;
@@ -369,6 +423,7 @@ export function createSavedProjectsController({ documentRef, repository, analysi
       actions.className = "saved-project-actions";
       const buttons = [["open", "Open"], ["edit", "Edit"], ["delete", "Delete"]];
       if (shareDialog && repository.getShareStatus) buttons.push(["share", "Share"]);
+      if (responseReview) buttons.push(["responses", "View Client Responses"]);
       for (const [action, label] of buttons) {
         const button = documentRef.createElement("button");
         button.type = "button";
@@ -380,7 +435,8 @@ export function createSavedProjectsController({ documentRef, repository, analysi
           if (action === "open") void openProject(project.id);
           else if (action === "edit") openEditDialog(project);
           else if (action === "delete") openDeleteDialog(project);
-          else shareDialog.open(project.id, owner, button);
+          else if (action === "share") shareDialog.open(project.id, owner, button);
+          else responseReview.open(project.id, owner, button);
         });
         actions.append(button);
       }
@@ -389,14 +445,14 @@ export function createSavedProjectsController({ documentRef, repository, analysi
     }
   }
 
-  async function loadProjects(snapshot = sessionSnapshot()) {
+  async function loadProjects(snapshot = sessionSnapshot(), { announce = true } = {}) {
     if (!snapshot || !snapshotIsCurrent(snapshot)) return;
     const token = ++loadingToken;
     activeSession = snapshot;
     empty.hidden = true;
     const beforeLoad = new Map(projects.map(project => [project.id, project]));
     if (loadIndicator) { loadIndicator.textContent = "Loading saved projects…"; loadIndicator.hidden = false; }
-    showStatus("");
+    if (announce) showStatus("");
     try {
       const loaded = await repository.list(snapshot);
       if (token !== loadingToken || !snapshotIsCurrent(snapshot)) return;
@@ -407,12 +463,12 @@ export function createSavedProjectsController({ documentRef, repository, analysi
       projects = [...changed, ...loaded.filter(({ id }) =>
         !changedIds.has(id) && (!beforeLoad.has(id) || currentIds.has(id)))];
       renderProjects();
-      if (changed.length || saveButton.disabled) return;
+      if (!announce || changed.length || saveButton.disabled) return;
       showStatus(projects.length ? `${projects.length} saved project${projects.length === 1 ? "" : "s"}.` : "No saved projects yet.", "success");
     } catch (failure) {
       if (token !== loadingToken || !snapshotIsCurrent(snapshot)) return;
       empty.hidden = true;
-      showStatus(`Could not load saved projects: ${failure?.message || "Please retry."}`, "error");
+      if (announce) showStatus(`Could not load saved projects: ${failure?.message || "Please retry."}`, "error");
     } finally {
       if (token === loadingToken && snapshotIsCurrent(snapshot)) {
         if (loadIndicator) loadIndicator.hidden = true;
@@ -443,10 +499,12 @@ export function createSavedProjectsController({ documentRef, repository, analysi
     showStatus("Saving project…");
     const title = state.brief?.project_title ?? "";
     try {
-      const saved = await repository.save(snapshot, { id: activeProjectId, title, state });
+      const saved = await repository.save(snapshot, { id: activeProjectId, title, state, updatedAt: activeProjectUpdatedAt });
       if (token !== actionToken || !snapshotIsCurrent(snapshot)) return;
       activeProjectId = saved.id;
       activeProjectTitle = saved.title;
+      activeProjectUpdatedAt = saved.updated_at;
+      activeProjectBaseline = JSON.stringify(state);
       projects = [saved, ...projects.filter((project) => project.id !== saved.id)];
       renderProjects();
       showStatus(`Saved “${saved.title}”.`, "success");
@@ -469,6 +527,8 @@ export function createSavedProjectsController({ documentRef, repository, analysi
       analysisController.restoreProjectState(project.state);
       activeProjectId = project.id;
       activeProjectTitle = project.title;
+      activeProjectUpdatedAt = project.updated_at;
+      activeProjectBaseline = JSON.stringify(analysisController.getProjectState());
       showStatus(`Opened “${project.title}”.`, "success");
     } catch (failure) {
       if (token === actionToken && snapshotIsCurrent(snapshot)) showStatus(`Could not open project: ${failure?.message || "Please retry."}`, "error");
@@ -518,7 +578,12 @@ export function createSavedProjectsController({ documentRef, repository, analysi
         if (token !== actionToken || modalState !== state || !snapshotIsCurrent(snapshot)) return;
         if (deleted === false) throw new Error("Project not found.");
         projects = projects.filter((project) => project.id !== state.project.id);
-        if (activeProjectId === state.project.id) { activeProjectId = null; activeProjectTitle = ""; }
+        if (activeProjectId === state.project.id) {
+          activeProjectId = null;
+          activeProjectTitle = "";
+          activeProjectUpdatedAt = null;
+          activeProjectBaseline = null;
+        }
         renderProjects();
         closeDialog();
         showStatus("Project deleted.", "success");
@@ -527,12 +592,17 @@ export function createSavedProjectsController({ documentRef, repository, analysi
         const stored = await repository.get(snapshot, state.project.id);
         if (token !== actionToken || modalState !== state || !snapshotIsCurrent(snapshot)) return;
         if (!stored) throw new Error("Project not found.");
-        const renamed = await repository.save(snapshot, { id: stored.id, state: stored.state, title });
+        const renamed = await repository.save(snapshot, { id: stored.id, state: stored.state, title, updatedAt: stored.updated_at });
         if (token !== actionToken || modalState !== state || !snapshotIsCurrent(snapshot)) return;
         projects = [renamed, ...projects.filter(project => project.id !== renamed.id)];
         if (activeProjectId === renamed.id) {
           activeProjectTitle = renamed.title;
-          analysisController.renameProject(renamed.title);
+          if (activeProjectUpdatedAt === stored.updated_at) {
+            const clean = JSON.stringify(analysisController.getProjectState()) === activeProjectBaseline;
+            activeProjectUpdatedAt = renamed.updated_at;
+            analysisController.renameProject(renamed.title);
+            if (clean) activeProjectBaseline = JSON.stringify(analysisController.getProjectState());
+          }
         }
         renderProjects();
         closeDialog();
@@ -556,6 +626,8 @@ export function createSavedProjectsController({ documentRef, repository, analysi
     closeDialog(false);
     activeProjectId = null;
     activeProjectTitle = "";
+    activeProjectUpdatedAt = null;
+    activeProjectBaseline = null;
     analysisController.clear();
     saveButton.disabled = false;
     showStatus("Started a new project.", "success");

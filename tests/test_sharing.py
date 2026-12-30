@@ -27,7 +27,7 @@ class MemoryFirestore:
     def collection(self, name):
         return MemoryReference(self.documents, (name,))
 
-    def transaction(self):
+    def transaction(self, *, read_only=False):
         operations = []
 
         class Transaction:
@@ -83,10 +83,10 @@ class MemoryReference:
     def get(self, field_paths=None, **_kwargs):
         data = copy.deepcopy(self.documents.get(self.path))
         if data is None:
-            return Mock(exists=False)
+            return Mock(exists=False, id=self.id)
         if field_paths is not None:
             data = {key: data[key] for key in field_paths if key in data}
-        return Mock(exists=True, to_dict=Mock(return_value=data), get=Mock(side_effect=data.__getitem__))
+        return Mock(exists=True, id=self.id, to_dict=Mock(return_value=data), get=Mock(side_effect=data.__getitem__))
 
 
 def commit_after(function):
