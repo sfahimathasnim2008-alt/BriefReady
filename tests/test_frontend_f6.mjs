@@ -20,7 +20,11 @@ class Element {
   append(...children) { this.children.push(...children); }
   replaceChildren(...children) { this.children = children; }
   setAttribute(name, value) { this.attributes[name] = value; }
-  dispatch(type) { this.listeners.get(type)?.({ preventDefault() {}, target: this }); }
+  dispatch(type) {
+    const event = { preventDefault() { this.defaultPrevented = true; }, target: this };
+    this.listeners.get(type)?.(event);
+    return event;
+  }
   focus() { this.ownerDocument.activeElement = this; }
   querySelector(selector) {
     return this.children.find((child) => selector === "textarea" ? child.tagName === "TEXTAREA"
@@ -238,8 +242,10 @@ test("New Project clears the working draft while Save creates and updates a proj
   const createdDate = runtime.elements.get("#saved-project-list").children[0].children[0].children[1].textContent;
   assert.match(createdDate, /Created .* · Updated /);
 
-  runtime.analysisController.restoreProjectState(fullProjectState("Updated request text."));
-  runtime.analysisController.restoreProjectState({ ...fullProjectState("Updated request text."), brief: { ...fullProjectState().brief, project_title: "Updated bakery title" } });
+  const updated = fullProjectState("Updated request text.");
+  updated.brief.project_title = "Updated bakery title";
+  updated.saved_brief = structuredClone(updated.brief);
+  runtime.analysisController.restoreProjectState(updated);
   runtime.elements.get("#save-project-button").dispatch("click");
   await waitFor(() => runtime.elements.get("#saved-projects-status").textContent.includes("Updated bakery title"), "save should update active project");
   assert.equal(runtime.savedProjectsController.getActiveProject().id, savedId);
@@ -252,6 +258,70 @@ test("New Project clears the working draft while Save creates and updates a proj
   assert.equal(runtime.savedProjectsController.getActiveProject().id, null);
   assert.equal(runtime.elements.get("#saved-project-list").children.length, 1);
 });
+
+for (const method of ["POST", "PUT"]) {
+  test(`${method} never reaches the adapter with pending edits or outdated questions and preserves the draft`, async () => {
+    const repository = createInMemoryProjectsRepository();
+    const save = repository.save;
+    const writes = [];
+    const traffic = [];
+    repository.save = (session, input) => {
+      writes.push(input);
+      return save(session, input);
+    };
+    const runtime = createRuntime({ repository, fetchImpl: async (url, options) => {
+      if (url === "/api/auth/me") return response(200, { uid: "user-a", email: "user-a@example.com" });
+      traffic.push(url);
+      if (url === "/api/questions/config") return response(500, { error: "AI unavailable" });
+      if (url === "/api/questions/fallback") return response(200, {
+        generation_mode: "fallback",
+        questions: [{ id: "fresh", requirement_ids: ["req-2", "req-3"], question: "When and where will delivery start?", source: "fallback" }],
+      });
+      return response(200, JSON.parse(options.body));
+    }});
+    await runtime.authController.ready;
+    const el = selector => runtime.elements.get(selector);
+    const controller = runtime.analysisController;
+    const saveProject = () => el("#save-project-button").dispatch("click");
+    const blocked = async message => {
+      const draft = controller.getProjectState();
+      const requests = [...traffic];
+      saveProject();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      assert.match(el("#saved-projects-status").textContent, message);
+      assert.deepEqual(controller.getProjectState(), draft);
+      assert.deepEqual(writes, []);
+      assert.deepEqual(traffic, requests);
+    };
+    controller.restoreProjectState(fullProjectState());
+    if (method === "PUT") {
+      saveProject();
+      await waitFor(() => runtime.savedProjectsController.getActiveProject().id, "initial save");
+      writes.length = 0;
+    }
+    const id = runtime.savedProjectsController.getActiveProject().id;
+    el("#brief-title").value = "Updated title";
+    el("#brief-title").dispatch("input");
+    await blocked(/Save Changes.*validate/);
+    el("#save-brief-button").dispatch("click");
+    await waitFor(() => controller.getProjectState().saved_brief.project_title === "Updated title", "F3 validation");
+    assert.deepEqual(traffic, ["/api/brief/validate"]);
+    await blocked(/outdated.*Regenerate.*delete all/i);
+    if (method === "POST") {
+      el("#questions-list").children[0].children.at(-1).dispatch("click");
+    } else {
+      el("#generate-questions-button").dispatch("click");
+      await waitFor(() => !controller.getProjectState().clarification_outdated, "regeneration refreshes questions");
+    }
+    assert.equal(controller.getProjectState().clarification_outdated, false);
+    saveProject();
+    await waitFor(() => el("#saved-projects-status").textContent.startsWith("Saved"), "resolved questions allow save");
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].id, id);
+    assert.deepEqual(writes[0].state.clarification_questions.map(q => q.id),
+      method === "POST" ? [] : ["fresh", "manual-question-1"]);
+  });
+}
 
 test("Open restores the saved analysis, edited brief, questions, and selection state", async () => {
   const runtime = createRuntime();
@@ -302,6 +372,58 @@ test("Edit renames and updates a project; Delete requires confirmation and suppo
   runtime.elements.get("#project-dialog-confirm").dispatch("click");
   await waitFor(() => runtime.elements.get("#saved-project-list").children.length === 0, "confirmed delete should remove project");
   assert.equal(runtime.elements.get("#project-dialog").open, false);
+});
+
+test("pending DELETE blocks Cancel, Escape and backdrop, recovers from failure and reconciles success", async () => {
+  const id = "d".repeat(32);
+  let finish;
+  let deletes = 0;
+  const runtime = createRuntime({ repository: null, fetchImpl: async (url, options) => {
+    if (url === "/api/auth/me") return response(200, { uid: "user-a", email: "user-a@example.com" });
+    if (options.method === "POST") return response(201, { id, ...JSON.parse(options.body) });
+    if (options.method === "GET") return response(200, { projects: [] });
+    assert.equal(url, "/api/projects/" + id);
+    assert.equal(options.method, "DELETE");
+    deletes++;
+    return new Promise(resolve => { finish = resolve; });
+  }});
+  await runtime.authController.ready;
+  const el = selector => runtime.elements.get(selector);
+  const dialog = el("#project-dialog");
+  const cancel = el("#project-dialog-cancel");
+  const confirm = el("#project-dialog-confirm");
+  runtime.analysisController.restoreProjectState(fullProjectState());
+  el("#save-project-button").dispatch("click");
+  await waitFor(() => runtime.savedProjectsController.getActiveProject().id === id, "create");
+  firstAction(runtime, "delete").dispatch("click");
+  for (const attempt of [1, 2]) {
+    confirm.dispatch("click");
+    await waitFor(() => deletes === attempt, "DELETE pending");
+    assert.equal(cancel.disabled, true);
+    assert.equal(confirm.disabled, true);
+    cancel.dispatch("click");
+    assert.equal(dialog.dispatch("cancel").defaultPrevented, true);
+    dialog.dispatch("click");
+    confirm.dispatch("click");
+    assert.equal(dialog.open, true);
+    assert.equal(runtime.savedProjectsController.getActiveProject().id, id);
+    assert.equal(el("#saved-project-list").children.length, 1);
+    if (attempt === 1) {
+      finish(Response.json({ error: "Project storage unavailable." }, { status: 503 }));
+      await waitFor(() => !confirm.disabled, "retry available");
+      assert.equal(cancel.disabled, false);
+      assert.equal(dialog.open, true);
+      assert.equal(el("#project-dialog-error").hidden, false);
+      assert.match(el("#project-dialog-error").textContent, /delete project.*storage unavailable/i);
+    } else {
+      finish(Response.json({ message: "Project deleted successfully." }));
+      await waitFor(() => !dialog.open, "successful deletion closes dialog");
+    }
+  }
+  assert.equal(deletes, 2);
+  assert.equal(runtime.savedProjectsController.getActiveProject().id, null);
+  assert.equal(el("#saved-project-list").children.length, 0);
+  assert.equal(el("#saved-projects-empty").hidden, false);
 });
 
 test("Account switching and logout clear saved projects, active project, and modal state", async () => {

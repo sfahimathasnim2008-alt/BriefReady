@@ -301,6 +301,7 @@ export function createSavedProjectsController({ documentRef, repository, analysi
     dialogMessage.textContent = "";
     dialogHeading.textContent = "";
     confirmButton.disabled = false;
+    cancelButton.disabled = false;
     modalState = null;
     if (dialogError) { dialogError.textContent = ""; dialogError.hidden = true; }
     if (restoreFocus && modalReturnFocus?.focus) modalReturnFocus.focus();
@@ -403,6 +404,18 @@ export function createSavedProjectsController({ documentRef, repository, analysi
     if (!snapshot) { showStatus("Verify your session before saving projects.", "error"); return; }
     const state = analysisController.getProjectState();
     if (!state.request_text.trim() && !state.analysis) { showStatus("Enter a client request before saving a project.", "error"); return; }
+    if (!state.brief) {
+      showStatus("Analyze the request to create a brief before saving.", "error");
+      return;
+    }
+    if (!state.brief_validated || JSON.stringify(state.brief) !== JSON.stringify(state.saved_brief)) {
+      showStatus("Use Save Changes to validate the current brief before saving the project.", "error");
+      return;
+    }
+    if (state.clarification_questions.length && state.clarification_outdated) {
+      showStatus("Clarification questions are outdated. Regenerate them or delete all questions before saving.", "error");
+      return;
+    }
     const token = ++actionToken;
     saveButton.disabled = true;
     showStatus("Saving project…");
@@ -475,10 +488,13 @@ export function createSavedProjectsController({ documentRef, repository, analysi
     }
     const token = ++actionToken;
     confirmButton.disabled = true;
+    dialogError.hidden = true;
     try {
       if (state.mode === "delete") {
-        await repository.delete(snapshot, state.project.id);
+        cancelButton.disabled = true;
+        const deleted = await repository.delete(snapshot, state.project.id);
         if (token !== actionToken || modalState !== state || !snapshotIsCurrent(snapshot)) return;
+        if (deleted === false) throw new Error("Project not found.");
         projects = projects.filter((project) => project.id !== state.project.id);
         if (activeProjectId === state.project.id) { activeProjectId = null; activeProjectTitle = ""; }
         renderProjects();
@@ -502,11 +518,14 @@ export function createSavedProjectsController({ documentRef, repository, analysi
       }
     } catch (failure) {
       if (token === actionToken && modalState === state && snapshotIsCurrent(snapshot)) {
-        dialogError.textContent = `Could not update project: ${failure?.message || "Please retry."}`;
+        dialogError.textContent = `Could not ${state.mode === "delete" ? "delete" : "update"} project: ${failure?.message || "Please retry."}`;
         dialogError.hidden = false;
       }
     } finally {
-      if (token === actionToken && modalState === state && snapshotIsCurrent(snapshot)) confirmButton.disabled = false;
+      if (token === actionToken && modalState === state && snapshotIsCurrent(snapshot)) {
+        confirmButton.disabled = false;
+        cancelButton.disabled = false;
+      }
     }
   }
 
@@ -522,9 +541,12 @@ export function createSavedProjectsController({ documentRef, repository, analysi
   });
   saveButton.addEventListener("click", () => { void saveProject(); });
   confirmButton.addEventListener("click", () => { void confirmDialog(); });
-  cancelButton.addEventListener("click", () => closeDialog());
-  dialog.addEventListener("cancel", (event) => { event.preventDefault(); closeDialog(); });
-  dialog.addEventListener("click", (event) => { if (event.target === dialog) closeDialog(); });
+  function dismissDialog() {
+    if (!cancelButton.disabled) closeDialog();
+  }
+  cancelButton.addEventListener("click", dismissDialog);
+  dialog.addEventListener("cancel", (event) => { event.preventDefault(); dismissDialog(); });
+  dialog.addEventListener("click", (event) => { if (event.target === dialog) dismissDialog(); });
 
   return {
     onSessionChange() { clearPrivateState(activeSession); },
@@ -913,6 +935,10 @@ export function createAnalysisController({
       remove.textContent = "Delete question";
       remove.addEventListener("click", () => {
         clarificationQuestions = clarificationQuestions.filter((item) => item.id !== question.id);
+        if (!clarificationQuestions.length) {
+          clarificationSnapshot = null;
+          clarificationAreOutdated = false;
+        }
         renderClarificationQuestions();
         updateClarificationState();
       });
@@ -1174,6 +1200,7 @@ export function createAnalysisController({
 
   function addManualQuestion() {
     if (!hasCurrentValidatedBrief() || clarificationGenerating) return;
+    if (!clarificationQuestions.length) clarificationSnapshot = briefFingerprint(briefState);
     do { clarificationQuestionCounter += 1; }
     while (clarificationQuestions.some(item => item.id === `manual-question-${clarificationQuestionCounter}`));
     clarificationQuestions.push({
@@ -1757,7 +1784,8 @@ export function createAnalysisController({
     clarificationGenerated = Boolean(savedState.clarification_generated);
     clarificationNoCandidates = Boolean(savedState.clarification_no_candidates);
     clarificationSnapshot = savedState.clarification_snapshot ?? (clarificationGenerated ? briefFingerprint(briefState) : null);
-    clarificationAreOutdated = Boolean(savedState.clarification_outdated);
+    clarificationAreOutdated = Boolean(savedState.clarification_outdated ||
+      (clarificationSnapshot && clarificationSnapshot !== briefFingerprint(briefState)));
     clarificationQuestionCounter = Number.isInteger(savedState.clarification_question_counter) ? savedState.clarification_question_counter : 0;
     manualRequirementCounter = Number.isInteger(savedState.manual_requirement_counter) ? savedState.manual_requirement_counter : 0;
     clarificationGenerating = false;
