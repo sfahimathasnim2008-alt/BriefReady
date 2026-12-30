@@ -1,7 +1,7 @@
 """F8 routes against the real storage adapter with an isolated document store."""
 
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 from backend import auth
@@ -18,7 +18,7 @@ class ResponseQuery:
         self.size = None
 
     def order_by(self, field, direction="ASCENDING"):
-        assert (field, direction) == ("__name__", "ASCENDING")
+        assert (field, direction) == ("__name__", "DESCENDING")
         return self
 
     def start_after(self, snapshot):
@@ -35,7 +35,7 @@ class ResponseQuery:
             ref.document(path[-1]).get() for path in ref.documents
             if path[:-1] == ref.path
         ]
-        children.sort(key=lambda item: item.id)
+        children.sort(key=lambda item: item.id, reverse=True)
         children.sort(key=lambda item: item.get("created_at"), reverse=True)
         if self.after:
             start = next(index for index, child in enumerate(children) if child.id == self.after)
@@ -236,3 +236,15 @@ class ResponsesTests(unittest.TestCase):
         with patch.object(self.store, "submit_response", side_effect=ServiceUnavailable("private details")):
             response = self.submit([(self.linked, "Monday")])
         self.assertEqual((response.status_code, response.json), (503, {"error": "Project storage unavailable."}))
+
+    def test_pagination_at_identical_timestamps_uses_descending_id_tiebreaker(self):
+        with patch("backend.project_storage.datetime") as clock:
+            # Keep the frozen time within the active link's seven-day window.
+            clock.now.return_value = datetime.fromisoformat(self.link["expires_at"]) - timedelta(days=1)
+            for index in range(22):
+                self.assertEqual(self.submit([(self.manual, str(index))]).status_code, 201)
+        first = self.listing()
+        second = self.client.get(self.responses, headers=self.owner, query_string={"after": first["next_cursor"]}).json
+        ids = [item["id"] for page in (first, second) for item in page["responses"]]
+        self.assertEqual(ids, sorted(set(ids), reverse=True))
+        self.assertEqual(len(ids), 22)

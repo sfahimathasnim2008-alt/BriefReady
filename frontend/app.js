@@ -1942,6 +1942,45 @@ export function createAnalysisController({
 
   async function validateGeneratedAnalysis(requestText, rawText, jsonSchema, task) {
     const parsed = validateRawAnalysis(rawText, jsonSchema);
+    const foldAsciiCase = text => text.replace(/[A-Z]/g, letter => letter.toLowerCase());
+    const foldedRequest = foldAsciiCase(requestText);
+    for (const entry of [...parsed.confirmed, ...parsed.unclear]) {
+      const { evidence } = entry;
+      if (typeof evidence !== "string" || requestText.includes(evidence)) continue;
+      // Recover a literal quote when the model added brackets or changed
+      // only ASCII letter case. Leave other rewrites for strict validation.
+      const quote = evidence.startsWith("[") && evidence.endsWith("]") ? evidence.slice(1, -1) : evidence;
+      if (!quote.trim()) continue;
+      if (requestText.includes(quote)) {
+        entry.evidence = quote;
+        continue;
+      }
+      const foldedQuote = foldAsciiCase(quote);
+      const index = foldedRequest.indexOf(foldedQuote);
+      if (index !== -1 && foldedRequest.indexOf(foldedQuote, index + 1) === -1) {
+        entry.evidence = requestText.slice(index, index + quote.length);
+      }
+    }
+    const exclusion = /^\s*(?:please\s+)?(?:(?:do not|don['’]t|never)\s+(?:add|include|use|enable|require|support)|exclude|omit|skip)\b/i;
+    if (parsed.confirmed.some(({ requirement, evidence }) => exclusion.test(requirement) !== exclusion.test(evidence))) {
+      throw new ValidationRejectionError("A confirmed item and its quoted evidence disagree about an explicit exclusion.");
+    }
+    const phrase = text => foldAsciiCase(text.trim().replace(/[.!?]+$/, ""));
+    const copiedRequirementHasDifferentEvidence = ({ requirement, evidence }) => {
+      if (typeof requirement !== "string" || typeof evidence !== "string" || !requestText.includes(evidence)) return false;
+      const feature = phrase(requirement);
+      const quote = phrase(evidence);
+      if (feature.length < 8 || !feature.includes(" ") || !quote || feature.includes(quote) || quote.includes(feature)) return false;
+      const offset = foldedRequest.indexOf(feature);
+      return offset !== -1 && !/[a-z0-9_]/i.test(foldedRequest[offset - 1] ?? "")
+        && !/[a-z0-9_]/i.test(foldedRequest[offset + feature.length] ?? "");
+    };
+    if (parsed.confirmed.some(copiedRequirementHasDifferentEvidence)) {
+      throw new ValidationRejectionError("A confirmed phrase from the client request is paired with a different passage. Quote the same feature in both fields.");
+    }
+    if (parsed.missing.some(({ requirement }) => exclusion.test(requirement))) {
+      throw new ValidationRejectionError("An explicit exclusion is not a missing feature to suggest.");
+    }
     try {
       return await fetchJson(
         "/api/validate-analysis",
@@ -2050,16 +2089,20 @@ export function createAnalysisController({
     ];
     let correction = null;
     let previousRaw = "";
+    let retryFromSource = false;
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
       if (!isCurrent(task)) return null;
-      const messages = correction
-        ? [
-          ...baseMessages,
-          { role: "assistant", content: previousRaw },
-          { role: "user", content: `Correct the JSON response. ${correction} Return only a valid JSON object with exactly project_type, confirmed, unclear, and missing.` },
-        ]
-        : baseMessages;
+      let messages = baseMessages;
+      if (correction) {
+        const instruction = `Correct the JSON response. ${correction} Return only a valid JSON object with exactly project_type, confirmed, unclear, and missing.`;
+        messages = retryFromSource
+          ? [
+            baseMessages[0],
+            { role: "user", content: `${instruction} Start again from the original client request below. Use short verbatim evidence phrases, and cover each explicit feature separately.\n\n${requestText}` },
+          ]
+          : [...baseMessages, { role: "assistant", content: previousRaw }, { role: "user", content: instruction }];
+      }
 
       assertPromptBudget(messages);
       let completion;
@@ -2084,6 +2127,7 @@ export function createAnalysisController({
         if (failure instanceof MalformedOutputError || failure instanceof ValidationRejectionError) {
           if (attempt === 0) {
             correction = failure.message;
+            retryFromSource = failure instanceof ValidationRejectionError;
             continue;
           }
         }

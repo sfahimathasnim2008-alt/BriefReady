@@ -402,6 +402,9 @@ test("validation rejection gets one corrective retry", async () => {
   await harness.controller.submit("request");
   assert.equal(modelCalls, 2);
   assert.match(prompts[1].at(-1).content, /Evidence did not match/);
+  assert.match(prompts[1].at(-1).content, /original client request below/);
+  assert.ok(prompts[1].at(-1).content.endsWith("\n\nrequest"));
+  assert.deepEqual(prompts[1].map(({ role }) => role), ["system", "user"]);
 });
 
 for (const failureCase of [
@@ -449,4 +452,107 @@ test("oversized input skips WebLLM and calls fallback", async () => {
   assert.equal(harness.getEngineCreates(), 0);
   assert.equal(fallbackCalls, 1);
   assert.match(harness.elements.get("#analysis-note").textContent, /too large/);
+});
+
+test("WebLLM evidence wrappers are removed only when the inner quote is literal", async () => {
+  const source = "Add search. [Product catalog] is required. Payments are optional.";
+  const modelOutput = {
+    project_type: "Website",
+    confirmed: [
+      { requirement: "Search", evidence: "[Add search.]" },
+      { requirement: "Catalog", evidence: "[Product catalog]" },
+    ],
+    unclear: [
+      { requirement: "Payments", evidence: "[Payments are optional.]", reason: "Confirm scope." },
+      { requirement: "Paraphrase", evidence: "[Payments are required.]", reason: "Check evidence." },
+    ],
+    missing: [],
+  };
+  const harness = makeHarness({createEngine: () => ({
+    chat: {completions: {create: async () => ({choices: [{message: {content: JSON.stringify(modelOutput)}}]})}},
+  })});
+  await harness.controller.submit(source);
+  const request = harness.fetchCalls.find(({url}) => url === "/api/validate-analysis");
+  const body = JSON.parse(request.options.body);
+  assert.equal(body.request_text, source);
+  assert.deepEqual(body.analysis.confirmed.map(entry => entry.evidence), ["Add search.", "[Product catalog]"]);
+  assert.deepEqual(body.analysis.unclear.map(entry => entry.evidence), ["Payments are optional.", "[Payments are required.]"]);
+});
+
+test("WebLLM cannot confirm an exclusion using unrelated affirmative evidence", async () => {
+  let calls = 0;
+  const harness = makeHarness({createEngine: () => ({
+    chat: {completions: {create: async () => {
+      calls += 1;
+      return {choices: [{message: {content: JSON.stringify({
+        project_type: "E-commerce",
+        confirmed: [{requirement: "Do not add online payments", evidence: "[product catalog]"}],
+        missing: [], unclear: [],
+      })}}]};
+    }}},
+  })});
+  await harness.controller.submit("Include a product catalog. Do not add online payments.");
+  assert.equal(calls, 2);
+  assert.equal(harness.fetchCalls.filter(({url}) => url === "/api/validate-analysis").length, 0);
+  assert.equal(harness.fetchCalls.filter(({url}) => url === "/api/fallback-analysis").length, 1);
+});
+
+test("WebLLM cannot suggest an explicit exclusion as a missing feature", async () => {
+  const harness = makeHarness({createEngine: () => ({
+    chat: {completions: {create: async () => ({choices: [{message: {content: JSON.stringify({
+      project_type: "E-commerce",
+      confirmed: [], unclear: [],
+      missing: [{requirement: "Do not add online payments.", reason: "The client explicitly excluded it."}],
+    })}}]})}},
+  })});
+  await harness.controller.submit("Include a product catalog. Do not add online payments.");
+  assert.equal(harness.fetchCalls.filter(({url}) => url === "/api/validate-analysis").length, 0);
+  assert.equal(harness.fetchCalls.filter(({url}) => url === "/api/fallback-analysis").length, 1);
+});
+
+test("WebLLM evidence with different ASCII case is copied from a unique original span", async () => {
+  const source = "Read temperature every minute and send an alert above 8 C. Shipping prices are undecided. WiFi or wifi.";
+  const modelOutput = {
+    project_type: "IoT",
+    confirmed: [{requirement: "Temperature alert", evidence: "[Send an alert above 8 C]"}],
+    unclear: [
+      {requirement: "Shipping prices", evidence: "shipping prices are undecided", reason: "Confirm pricing."},
+      {requirement: "Radio", evidence: "WIFI", reason: "Confirm radio."},
+      {requirement: "Alert threshold", evidence: "send an alert above 9 C", reason: "Confirm threshold."},
+    ],
+    missing: [],
+  };
+  const harness = makeHarness({createEngine: () => ({
+    chat: {completions: {create: async () => ({choices: [{message: {content: JSON.stringify(modelOutput)}}]})}},
+  })});
+  await harness.controller.submit(source);
+  const request = harness.fetchCalls.find(({url}) => url === "/api/validate-analysis");
+  const { analysis } = JSON.parse(request.options.body);
+  assert.equal(analysis.confirmed[0].evidence, "send an alert above 8 C");
+  assert.deepEqual(analysis.unclear.map(({ evidence }) => evidence), [
+    "Shipping prices are undecided", "WIFI", "send an alert above 9 C",
+  ]);
+});
+
+test("WebLLM retries a copied confirmed feature paired with another literal quote", async () => {
+  let calls = 0;
+  const harness = makeHarness({createEngine: () => ({
+    chat: {completions: {create: async () => {
+      calls += 1;
+      return {choices: [{message: {content: JSON.stringify({
+        project_type: "Mobile app",
+        confirmed: [{
+          requirement: "Send weather alerts",
+          evidence: calls === 1 ? "Save trail maps offline" : "send weather alerts",
+        }],
+        unclear: [], missing: [],
+      })}}]};
+    }}},
+  })});
+  await harness.controller.submit("Save trail maps offline and send weather alerts.");
+  assert.equal(calls, 2);
+  const validations = harness.fetchCalls.filter(({url}) => url === "/api/validate-analysis");
+  assert.equal(validations.length, 1);
+  assert.equal(JSON.parse(validations[0].options.body).analysis.confirmed[0].evidence, "send weather alerts");
+  assert.equal(harness.fetchCalls.filter(({url}) => url === "/api/fallback-analysis").length, 0);
 });

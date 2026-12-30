@@ -1,5 +1,6 @@
 import re
 
+from .brief import MAX_REQUIREMENT_LENGTH, MAX_REQUIREMENTS
 from .validator import validate_analysis
 
 
@@ -118,7 +119,7 @@ def build_fallback_analysis(request_text):
 
         # Keep the user's own wording, including any qualifications in the quote.
         entry = {"requirement": evidence, "evidence": evidence}
-        if entry not in confirmed:
+        if len(evidence) <= MAX_REQUIREMENT_LENGTH and entry not in confirmed:
             confirmed.append(entry)
 
     unclear = []
@@ -133,6 +134,9 @@ def build_fallback_analysis(request_text):
         for topic, pattern, question in (*DOMAIN_TOPICS[project_type], *GENERAL_TOPICS)
         if not re.search(rf"\b(?:{pattern})\b", request_text, re.IGNORECASE)
     ]
+
+    # Keep space for uncertainty and gaps when a request contains many clauses.
+    confirmed = confirmed[:MAX_REQUIREMENTS - len(unclear) - len(missing)]
 
     result = validate_analysis(
         request_text,
