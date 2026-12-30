@@ -95,6 +95,156 @@ export function createInMemoryProjectsRepository() {
   };
 }
 
+function originalProjectBrief(analysis) {
+  const requirements = [];
+  for (const category of ["confirmed", "unclear", "missing"]) {
+    for (const item of analysis[category]) {
+      const id = `req-${requirements.length + 1}`;
+      requirements.push({
+        id, category, requirement: item.requirement, source: analysis.analysis_mode,
+        original_requirement_id: id, evidence: item.evidence ?? null, reason: item.reason ?? null,
+      });
+    }
+  }
+  return { project_title: analysis.project_type, original_analysis: analysis, requirements };
+}
+
+function projectBody({ title, state }) {
+  if (!state?.brief) throw new Error("Analyze the request before saving a project.");
+  if (!title.trim() || [...title].length > 200) throw new Error("Enter a project title of up to 200 characters.");
+  const { original_analysis: analysis, requirements } = state.brief;
+  const { original_text, analysis_mode, project_type, confirmed, unclear, missing } = analysis;
+  if (requirements.length > 200 || confirmed.length + unclear.length + missing.length > 200) {
+    throw new Error("A project may contain at most 200 requirements.");
+  }
+  const brief = {
+    project_title: title,
+    original_analysis: {
+      original_text, analysis_mode, project_type,
+      confirmed: confirmed.map(({ requirement, evidence }) => ({ requirement, evidence })),
+      unclear: unclear.map(({ requirement, evidence, reason }) => ({ requirement, evidence, reason })),
+      missing: missing.map(({ requirement, reason }) => ({ requirement, reason })),
+    },
+    requirements: requirements.map(({ id, requirement, category, source, original_requirement_id, evidence, reason }) =>
+      ({ id, requirement, category, source, original_requirement_id, evidence, reason })),
+  };
+  const questions = (state.clarification_questions ?? []).map(({ id, requirement_ids, question, source, selected }) =>
+    ({ id, requirement_ids, question, source, selected }));
+  const body = JSON.stringify({ brief, questions });
+  const encoder = new TextEncoder();
+  if (encoder.encode(body).length > 4 * 1024 * 1024) throw new Error("Project is too large to store.");
+
+  // Match validate_brief's source/evidence normalization for the compact storage limit.
+  const originals = new Map(originalProjectBrief(analysis).requirements.map(item => [item.id, item]));
+  for (const item of brief.requirements) {
+    const original = originals.get(item.original_requirement_id);
+    const unchanged = original && ["requirement", "category", "reason"].every(key => item[key] === original[key]);
+    item.source = unchanged ? original.source : "manual";
+    item.evidence = unchanged ? original.evidence : null;
+  }
+  if (encoder.encode(JSON.stringify({ brief, questions })).length > 1_000_000) {
+    throw new Error("Project is too large to store.");
+  }
+  return body;
+}
+
+function projectPath(id) {
+  if (typeof id !== "string" || !/^[0-9a-f]{32}$/.test(id)) throw new Error("Project not found.");
+  return `/api/projects/${id}`;
+}
+
+export function createApiProjectsRepository({ authenticatedFetch, authAdapter, getAuthController }) {
+  let activeSession = null;
+  const isCurrent = (session) => {
+    const context = getAuthController()?.getSessionContext?.();
+    let firebaseUser = null;
+    try { firebaseUser = authAdapter?.getCurrentUser?.() ?? null; } catch {}
+    return Boolean(session && activeSession?.user === session.user && activeSession.uid === session.uid
+      && activeSession.sessionGeneration === session.sessionGeneration && context?.verified && context.user === session.user
+      && context.uid === session.uid && context.generation === session.sessionGeneration
+      && firebaseUser === session.user && firebaseUser?.uid === session.uid);
+  };
+  const assertCurrent = (session) => {
+    if (!isCurrent(session)) throw new StaleAuthRequestError();
+  };
+  const request = async (session, url, options = {}) => {
+    assertCurrent(session);
+    const response = await authenticatedFetch(url, { ...options, headers: { "Content-Type": "application/json" } });
+    assertCurrent(session);
+    const payload = await response.json();
+    // Parsing JSON is asynchronous too; never let its result cross a session boundary.
+    assertCurrent(session);
+    if (response.status !== (options.method === "POST" ? 201 : 200)) {
+      throw new ApiError(response.status, payload?.error || `Project request failed (${response.status}).`);
+    }
+    return payload;
+  };
+  const fromFull = (value) => {
+    projectPath(value.id);
+    const { requirements, original_analysis } = value.brief;
+    const state = {
+      request_text: original_analysis.original_text,
+      analysis: original_analysis,
+      brief: value.brief,
+      original_brief: originalProjectBrief(original_analysis),
+      saved_brief: value.brief,
+      brief_validated: true,
+      clarification_questions: value.questions.map((question) => ({
+        ...question,
+        requirement_labels: question.requirement_ids.map((id) => requirements.find((item) => item.id === id)?.requirement ?? id),
+        original_question: question.question,
+        original_source: question.source,
+        edited: false,
+        manual: question.source === "manual",
+      })),
+      clarification_generated: value.questions.length > 0,
+      clarification_no_candidates: false,
+      clarification_snapshot: null,
+      clarification_question_counter: 0,
+      manual_requirement_counter: 0,
+    };
+    return { id: value.id, title: value.brief?.project_title ?? "Untitled project", created_at: value.created_at, updated_at: value.updated_at, state };
+  };
+  return {
+    activateSession(session) { activeSession = session; },
+    clearSession(session) { if (activeSession?.user === session?.user && activeSession?.sessionGeneration === session?.sessionGeneration) activeSession = null; },
+    async list(session) {
+      assertCurrent(session);
+      const payload = await request(session, "/api/projects", { method: "GET" });
+      assertCurrent(session);
+      return payload.projects.map(({ id, project_title, created_at, updated_at }) => {
+        projectPath(id);
+        return { id, title: project_title, created_at, updated_at };
+      });
+    },
+    async get(session, id) {
+      assertCurrent(session);
+      const value = await request(session, projectPath(id), { method: "GET" });
+      assertCurrent(session);
+      if (value.id !== id) throw new Error("Project not found.");
+      return fromFull(value);
+    },
+    async save(session, input) {
+      assertCurrent(session);
+      const updating = input.id != null;
+      const value = await request(session, updating ? projectPath(input.id) : "/api/projects", {
+        method: updating ? "PUT" : "POST",
+        body: projectBody(input),
+      });
+      assertCurrent(session);
+      if (updating && value.id !== input.id) throw new Error("Project not found.");
+      return fromFull(value);
+    },
+    async delete(session, id) {
+      assertCurrent(session);
+      const result = await request(session, projectPath(id), { method: "DELETE" });
+      assertCurrent(session);
+      if (result.message !== "Project deleted successfully.") throw new Error("Could not confirm deletion.");
+      return true;
+    },
+  };
+}
+
 export function createSavedProjectsController({ documentRef, repository, analysisController, authAdapter, getAuthController }) {
   const panel = documentRef.querySelector("#saved-projects");
   const list = documentRef.querySelector("#saved-project-list");
@@ -125,7 +275,7 @@ export function createSavedProjectsController({ documentRef, repository, analysi
     let firebaseUser = null;
     try { firebaseUser = authAdapter?.getCurrentUser?.() ?? null; } catch {}
     if (!context?.verified || !context.uid || !context.user || context.user !== firebaseUser || context.user.uid !== context.uid) return null;
-    return { user: context.user, uid: context.uid, sessionGeneration: context.generation };
+    return Object.freeze({ user: context.user, uid: context.uid, sessionGeneration: context.generation });
   }
 
   function snapshotIsCurrent(snapshot) {
@@ -147,6 +297,10 @@ export function createSavedProjectsController({ documentRef, repository, analysi
     if (dialog.open && typeof dialog.close === "function") dialog.close();
     dialog.open = false;
     dialog.hidden = true;
+    dialogInput.value = "";
+    dialogMessage.textContent = "";
+    dialogHeading.textContent = "";
+    confirmButton.disabled = false;
     modalState = null;
     if (dialogError) { dialogError.textContent = ""; dialogError.hidden = true; }
     if (restoreFocus && modalReturnFocus?.focus) modalReturnFocus.focus();
@@ -176,6 +330,7 @@ export function createSavedProjectsController({ documentRef, repository, analysi
   }
 
   function renderProjects() {
+    const owner = activeSession;
     list.replaceChildren();
     empty.hidden = projects.length > 0;
     for (const project of projects) {
@@ -199,6 +354,7 @@ export function createSavedProjectsController({ documentRef, repository, analysi
         button.dataset.projectAction = action;
         button.dataset.projectId = project.id;
         button.addEventListener("click", () => {
+          if (!snapshotIsCurrent(owner) || saveButton.disabled) return;
           if (action === "open") void openProject(project.id);
           else if (action === "edit") openEditDialog(project);
           else openDeleteDialog(project);
@@ -214,25 +370,35 @@ export function createSavedProjectsController({ documentRef, repository, analysi
     if (!snapshot || !snapshotIsCurrent(snapshot)) return;
     const token = ++loadingToken;
     activeSession = snapshot;
+    empty.hidden = true;
+    const beforeLoad = new Map(projects.map(project => [project.id, project]));
     if (loadIndicator) { loadIndicator.textContent = "Loading saved projects…"; loadIndicator.hidden = false; }
     showStatus("");
     try {
       const loaded = await repository.list(snapshot);
       if (token !== loadingToken || !snapshotIsCurrent(snapshot)) return;
-      projects = Array.isArray(loaded) ? loaded : [];
+      // Reconcile writes that completed while the list was in flight.
+      const changed = projects.filter(project => beforeLoad.get(project.id) !== project);
+      const currentIds = new Set(projects.map(project => project.id));
+      const changedIds = new Set(changed.map(project => project.id));
+      projects = [...changed, ...loaded.filter(({ id }) =>
+        !changedIds.has(id) && (!beforeLoad.has(id) || currentIds.has(id)))];
       renderProjects();
+      if (changed.length || saveButton.disabled) return;
       showStatus(projects.length ? `${projects.length} saved project${projects.length === 1 ? "" : "s"}.` : "No saved projects yet.", "success");
     } catch (failure) {
       if (token !== loadingToken || !snapshotIsCurrent(snapshot)) return;
-      projects = [];
-      renderProjects();
+      empty.hidden = true;
       showStatus(`Could not load saved projects: ${failure?.message || "Please retry."}`, "error");
     } finally {
-      if (token === loadingToken && snapshotIsCurrent(snapshot) && loadIndicator) loadIndicator.hidden = true;
+      if (token === loadingToken && snapshotIsCurrent(snapshot)) {
+        if (loadIndicator) loadIndicator.hidden = true;
+      }
     }
   }
 
   async function saveProject() {
+    if (saveButton.disabled) return;
     const snapshot = sessionSnapshot();
     if (!snapshot) { showStatus("Verify your session before saving projects.", "error"); return; }
     const state = analysisController.getProjectState();
@@ -240,7 +406,7 @@ export function createSavedProjectsController({ documentRef, repository, analysi
     const token = ++actionToken;
     saveButton.disabled = true;
     showStatus("Saving project…");
-    const title = state.brief?.project_title?.trim() || state.analysis?.project_type?.trim() || activeProjectTitle || "Untitled project";
+    const title = state.brief?.project_title ?? "";
     try {
       const saved = await repository.save(snapshot, { id: activeProjectId, title, state });
       if (token !== actionToken || !snapshotIsCurrent(snapshot)) return;
@@ -294,9 +460,10 @@ export function createSavedProjectsController({ documentRef, repository, analysi
   }
 
   function openEditDialog(project) { openDialog({ mode: "edit", project }, "Rename saved project", "Choose a title for this project."); }
-  function openDeleteDialog(project) { openDialog({ mode: "delete", project }, "Delete saved project?", `“${project.title}” will be removed from this session.`); }
+  function openDeleteDialog(project) { openDialog({ mode: "delete", project }, "Delete saved project?", `“${project.title}” will be permanently deleted from your account.`); }
 
   async function confirmDialog() {
+    if (confirmButton.disabled) return;
     const state = modalState;
     const snapshot = sessionSnapshot();
     if (!state || !snapshot) { closeDialog(); return; }
@@ -318,10 +485,17 @@ export function createSavedProjectsController({ documentRef, repository, analysi
         closeDialog();
         showStatus("Project deleted.", "success");
       } else {
-        const renamed = await repository.save(snapshot, { ...state.project, title: dialogInput.value.trim() });
+        const title = dialogInput.value.trim();
+        const stored = await repository.get(snapshot, state.project.id);
         if (token !== actionToken || modalState !== state || !snapshotIsCurrent(snapshot)) return;
-        projects = projects.map((project) => project.id === renamed.id ? renamed : project);
-        if (activeProjectId === renamed.id) activeProjectTitle = renamed.title;
+        if (!stored) throw new Error("Project not found.");
+        const renamed = await repository.save(snapshot, { id: stored.id, state: stored.state, title });
+        if (token !== actionToken || modalState !== state || !snapshotIsCurrent(snapshot)) return;
+        projects = [renamed, ...projects.filter(project => project.id !== renamed.id)];
+        if (activeProjectId === renamed.id) {
+          activeProjectTitle = renamed.title;
+          analysisController.renameProject(renamed.title);
+        }
         renderProjects();
         closeDialog();
         showStatus(`Renamed to “${renamed.title}”.`, "success");
@@ -378,7 +552,7 @@ export function bootstrapApplication({ documentRef, fetchImpl, authAdapter }) {
   });
   const savedProjectsController = createSavedProjectsController({
     documentRef,
-    repository: globalThis.briefReadyProjectsRepository ?? createInMemoryProjectsRepository(),
+    repository: globalThis.briefReadyProjectsRepository ?? createApiProjectsRepository({ authenticatedFetch, authAdapter, getAuthController: () => authController }),
     analysisController,
     authAdapter,
     getAuthController: () => authController,
@@ -1000,7 +1174,8 @@ export function createAnalysisController({
 
   function addManualQuestion() {
     if (!hasCurrentValidatedBrief() || clarificationGenerating) return;
-    clarificationQuestionCounter += 1;
+    do { clarificationQuestionCounter += 1; }
+    while (clarificationQuestions.some(item => item.id === `manual-question-${clarificationQuestionCounter}`));
     clarificationQuestions.push({
       id: `manual-question-${clarificationQuestionCounter}`,
       requirement_ids: [],
@@ -1581,7 +1756,7 @@ export function createAnalysisController({
       : [];
     clarificationGenerated = Boolean(savedState.clarification_generated);
     clarificationNoCandidates = Boolean(savedState.clarification_no_candidates);
-    clarificationSnapshot = typeof savedState.clarification_snapshot === "string" ? savedState.clarification_snapshot : null;
+    clarificationSnapshot = savedState.clarification_snapshot ?? (clarificationGenerated ? briefFingerprint(briefState) : null);
     clarificationAreOutdated = Boolean(savedState.clarification_outdated);
     clarificationQuestionCounter = Number.isInteger(savedState.clarification_question_counter) ? savedState.clarification_question_counter : 0;
     manualRequirementCounter = Number.isInteger(savedState.manual_requirement_counter) ? savedState.manual_requirement_counter : 0;
@@ -1954,6 +2129,14 @@ export function createAnalysisController({
     submit,
     renderAnalysis,
     getProjectState,
+    renameProject(title) {
+      if (!briefState) return;
+      briefState.project_title = title;
+      if (savedBriefState) savedBriefState.project_title = title;
+      if (briefTitleInput) briefTitleInput.value = title;
+      if (clarificationSnapshot && !clarificationAreOutdated) clarificationSnapshot = briefFingerprint(savedBriefState);
+      updateBriefStatus();
+    },
     restoreProjectState,
     restoreRestartDraft,
     discardRestartDraftUnlessUid,

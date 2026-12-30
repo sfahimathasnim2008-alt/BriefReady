@@ -9,7 +9,11 @@ import {
   initializeFirebaseAuthAdapter,
   StaleAuthRequestError,
 } from "../frontend/auth.js";
-import { bootstrapApplication, createAnalysisController, createApplicationAuthenticatedFetch } from "../frontend/app.js";
+import { bootstrapApplication, createAnalysisController, createApplicationAuthenticatedFetch, createInMemoryProjectsRepository } from "../frontend/app.js";
+
+// F5 isolates authentication behavior from the project API. Production bootstrap
+// now defaults to REST, so select the existing in-memory seam for this test file.
+globalThis.briefReadyProjectsRepository = createInMemoryProjectsRepository();
 
 class Element {
   constructor(tagName = "div") {

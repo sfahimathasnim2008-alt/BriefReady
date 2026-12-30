@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { bootstrapApplication, createInMemoryProjectsRepository } from "../frontend/app.js";
+import { bootstrapApplication, createApiProjectsRepository, createInMemoryProjectsRepository } from "../frontend/app.js";
 
 class Element {
   constructor(tagName = "div") {
@@ -129,9 +129,9 @@ const analysis = {
   original_text: "Create a bakery site with online ordering.",
   analysis_mode: "fallback",
   project_type: "Bakery site",
-  confirmed: [{ requirement: "Show product menu", evidence: "bakery site", reason: null }],
+  confirmed: [{ requirement: "Show product menu", evidence: "bakery site" }],
   unclear: [{ requirement: "Delivery area", evidence: "online ordering", reason: "The service area is not specified." }],
-  missing: [{ requirement: "Launch date", evidence: null, reason: "No target date was stated." }],
+  missing: [{ requirement: "Launch date", reason: "No target date was stated." }],
 };
 
 function fullProjectState(requestText = analysis.original_text) {
@@ -139,9 +139,9 @@ function fullProjectState(requestText = analysis.original_text) {
     project_title: "Bakery site",
     original_analysis: analysis,
     requirements: [
-      { id: "r-confirmed", requirement: "Show product menu", category: "confirmed", source: "fallback", original_requirement_id: "r-confirmed", evidence: "bakery site", reason: null },
-      { id: "r-unclear", requirement: "Delivery area", category: "unclear", source: "fallback", original_requirement_id: "r-unclear", evidence: "online ordering", reason: "The service area is not specified." },
-      { id: "r-missing", requirement: "Launch date", category: "missing", source: "fallback", original_requirement_id: "r-missing", evidence: null, reason: "No target date was stated." },
+      { id: "req-1", requirement: "Show product menu", category: "confirmed", source: "fallback", original_requirement_id: "req-1", evidence: "bakery site", reason: null },
+      { id: "req-2", requirement: "Delivery area", category: "unclear", source: "fallback", original_requirement_id: "req-2", evidence: "online ordering", reason: "The service area is not specified." },
+      { id: "req-3", requirement: "Launch date", category: "missing", source: "fallback", original_requirement_id: "req-3", evidence: null, reason: "No target date was stated." },
     ],
   };
   const editedBrief = structuredClone(originalBrief);
@@ -159,7 +159,7 @@ function fullProjectState(requestText = analysis.original_text) {
     brief_validated: true,
     clarification_questions: [{
       id: "manual-question-1",
-      requirement_ids: ["r-unclear"],
+      requirement_ids: ["req-2"],
       requirement_labels: ["Delivery area and fees"],
       question: "Which neighborhoods should delivery cover?",
       original_question: "Which neighborhoods should delivery cover?",
@@ -317,6 +317,8 @@ test("Account switching and logout clear saved projects, active project, and mod
   await waitFor(() => runtime.authController.getUser()?.uid === "user-b", "second account should verify");
   assert.equal(runtime.elements.get("#saved-project-list").children.length, 0);
   assert.equal(runtime.elements.get("#project-dialog").open, false);
+  assert.equal(runtime.elements.get("#project-dialog-message").textContent, "");
+  assert.equal(runtime.elements.get("#project-dialog-title").value, "");
   assert.equal(runtime.savedProjectsController.getActiveProject().id, null);
 
   runtime.analysisController.restoreProjectState(fullProjectState("B's private request"));
@@ -386,5 +388,199 @@ test("logout during an in-flight project save discards the result before renderi
   assert.equal(runtime.savedProjectsController.getActiveProject().id, null);
   runtime.session.deliverCurrentUser();
   await waitFor(() => runtime.elements.get("#workspace").hidden, "logout should close the private workspace");
+  assert.equal(runtime.elements.get("#saved-project-list").children.length, 0);
+});
+
+test("production CRUD uses exact authenticated payloads and renames a summary without losing content", async () => {
+  const calls = [];
+  const id = "a".repeat(32);
+  const path = "/api/projects/" + id;
+  const created_at = "2026-01-01T00:00:00.000001Z";
+  let stored;
+  const runtime = createRuntime({ repository: null, fetchImpl: async (url, options) => {
+    if (url === "/api/auth/me") return response(200, { uid: "user-a", email: "user-a@example.com" });
+    const { method, headers, body } = options;
+    calls.push([method, url]);
+    assert.equal(headers.get("Authorization"), "Bearer user-a-token");
+    assert.equal(headers.get("Content-Type"), "application/json");
+    if (method === "POST" || method === "PUT") {
+      stored = { id, created_at, updated_at: created_at, ...JSON.parse(body) };
+      return Response.json(stored, { status: method === "POST" ? 201 : 200 });
+    }
+    assert.equal(body, undefined);
+    if (url === "/api/projects") return Response.json({ projects: stored
+      ? [{ id, created_at, updated_at: stored.updated_at, project_title: stored.brief.project_title }] : [] });
+    if (method === "GET") return Response.json(stored);
+    return Response.json({ message: "Project deleted successfully." });
+  }});
+  await runtime.authController.ready;
+  const state = fullProjectState();
+  const questions = [
+    { id: "manual-question-1", requirement_ids: [], question: "Who approves?", source: "manual", selected: false },
+    { id: "q-1", requirement_ids: ["req-2"], question: "Q".repeat(2032), source: "fallback", selected: true },
+  ];
+  state.clarification_questions = questions.map(q => ({ ...q, edited: false, requirement_labels: [] }));
+  runtime.analysisController.restoreProjectState(state);
+  const el = selector => runtime.elements.get(selector);
+  const click = selector => el(selector).dispatch("click");
+  click("#save-project-button");
+  await waitFor(() => runtime.savedProjectsController.getActiveProject().id === id, "create failed");
+  assert.deepEqual(stored, { id, created_at, updated_at: created_at, brief: state.brief, questions });
+  click("#new-project-button");
+  await runtime.savedProjectsController.reload();
+  firstAction(runtime, "edit").dispatch("click");
+  el("#project-dialog-title").value = "Renamed";
+  click("#project-dialog-confirm");
+  await waitFor(() => !el("#project-dialog").open, "rename failed");
+  assert.deepEqual(stored.brief, { ...state.brief, project_title: "Renamed" });
+  assert.deepEqual(stored.questions, questions);
+  firstAction(runtime, "open").dispatch("click");
+  await waitFor(() => runtime.savedProjectsController.getActiveProject().id === id, "open failed");
+  const restored = runtime.analysisController.getProjectState();
+  assert.deepEqual(restored.analysis, state.analysis);
+  assert.deepEqual(restored.original_brief, state.original_brief);
+  assert.deepEqual(restored.brief, stored.brief);
+  assert.deepEqual(restored.clarification_questions.map(q => q.selected), [false, true]);
+  click("#add-question-button");
+  assert.equal(runtime.analysisController.getClarificationQuestions().at(-1).id, "manual-question-2");
+  runtime.analysisController.restoreProjectState({ ...restored, clarification_questions: [] });
+  click("#save-project-button");
+  await waitFor(() => el("#saved-projects-status").textContent.startsWith("Saved"), "update failed");
+  assert.deepEqual(stored.questions, []);
+  firstAction(runtime, "delete").dispatch("click");
+  assert.equal(el("#project-dialog-confirm").disabled, false);
+  click("#project-dialog-cancel");
+  firstAction(runtime, "delete").dispatch("click");
+  click("#project-dialog-confirm");
+  await waitFor(() => !el("#saved-project-list").children.length, "delete failed");
+  assert.deepEqual(calls, [
+    ["GET", "/api/projects"], ["POST", "/api/projects"], ["GET", "/api/projects"],
+    ["GET", path], ["PUT", path], ["GET", path], ["PUT", path], ["DELETE", path],
+  ]);
+});
+
+test("production adapter rejects a response whose JSON finishes after the Firebase user changes", async () => {
+  let finishJson;
+  const session = createAuthSession();
+  let controller;
+  const repository = createApiProjectsRepository({
+    authenticatedFetch: async () => ({ ok: true, status: 200, json: () => new Promise((resolve) => { finishJson = () => resolve({ projects: [] }); }) }),
+    authAdapter: session.authAdapter,
+    getAuthController: () => controller,
+  });
+  const context = { user: session.getCurrentUser(), uid: "user-a", generation: 7, verified: true };
+  controller = { getSessionContext: () => context };
+  const snapshot = { user: context.user, uid: context.uid, sessionGeneration: context.generation };
+  repository.activateSession(snapshot);
+  const pending = repository.list(snapshot);
+  await waitFor(() => typeof finishJson === "function", "response JSON should be pending");
+  session.switchTo("user-b");
+  finishJson();
+  await assert.rejects(pending, /authentication session changed/i);
+});
+
+test("REST failures keep drafts visible and distinguish storage and authentication outages", async () => {
+  let failure;
+  const runtime = createRuntime({ repository: null, fetchImpl: async url => {
+    if (url === "/api/auth/me") return Response.json({ uid: "user-a", email: "user-a@example.com" });
+    if (!failure) return Response.json({ projects: [] });
+    return Response.json(failure.body, { status: failure.status });
+  }});
+  await runtime.authController.ready;
+  runtime.analysisController.restoreProjectState(fullProjectState());
+  const draft = runtime.analysisController.getProjectState();
+  for (const [status, body] of [
+    [400, { error: "Invalid JSON request body." }],
+    [404, { error: "Project not found." }],
+    [413, { error: "Project is too large to store." }],
+    [503, { error: "Project storage unavailable." }],
+    [503, { error: "Authentication service unavailable.", code: "AUTH_UNAVAILABLE" }],
+  ]) {
+    failure = { status, body };
+    const save = runtime.elements.get("#save-project-button");
+    save.dispatch("click");
+    await waitFor(() => !save.disabled, "save should unlock");
+    assert.ok(runtime.elements.get("#saved-projects-status").textContent.includes(body.error));
+    assert.deepEqual(runtime.analysisController.getProjectState(), draft);
+    assert.equal(runtime.elements.get("#workspace").hidden, false);
+  }
+});
+
+test("project requests refresh once for the initiating Firebase User and clear private data on final 401", async () => {
+  const session = createAuthSession();
+  const owner = session.getCurrentUser();
+  const tokens = [];
+  session.authAdapter.getIdToken = async (force, user) => {
+    tokens.push({ force, user });
+    return force ? "renewed" : "initial";
+  };
+  const headers = [];
+  const runtime = createRuntime({ repository: null, session, fetchImpl: async (url, options) => {
+    if (url === "/api/auth/me") return Response.json({ uid: owner.uid, email: owner.email });
+    if (options.method === "GET") return Response.json({ projects: [] });
+    headers.push(options.headers.get("Authorization"));
+    return Response.json({ error: "Authentication required.", code: headers.length === 1 ? "TOKEN_EXPIRED" : "UNAUTHORIZED" }, { status: 401 });
+  }});
+  await runtime.authController.ready;
+  runtime.analysisController.restoreProjectState(fullProjectState());
+  runtime.elements.get("#save-project-button").dispatch("click");
+  await waitFor(() => session.getCurrentUser() === null, "final 401 should end the session");
+  assert.deepEqual(headers, ["Bearer initial", "Bearer renewed"]);
+  assert.equal(tokens.filter(token => token.force).length, 1);
+  assert.ok(tokens.every(token => token.user === owner));
+  assert.equal(runtime.analysisController.getProjectState().brief, null);
+  assert.equal(runtime.elements.get("#workspace").hidden, true);
+});
+
+test("project limits reject oversized UTF-8 bodies, titles, requirements and invalid IDs before dispatch", async () => {
+  const user = { uid: "a" };
+  const snapshot = { user, uid: user.uid, sessionGeneration: 1 };
+  let requests = 0;
+  const repository = createApiProjectsRepository({
+    authenticatedFetch: async () => { requests++; throw new Error("Unexpected request"); },
+    authAdapter: { getCurrentUser: () => user },
+    getAuthController: () => ({ getSessionContext: () => ({ user, uid: user.uid, generation: 1, verified: true }) }),
+  });
+  repository.activateSession(snapshot);
+  const state = fullProjectState();
+  const save = (title = "Title") => repository.save(snapshot, { title, state });
+  await assert.rejects(save("X".repeat(201)), /200/);
+  await assert.rejects(repository.get(snapshot, "A".repeat(32)), /not found/);
+  await assert.rejects(repository.delete(snapshot, "../projects"), /not found/);
+  for (const size of [250000, 1048576]) {
+    state.clarification_questions[0].question = "🍞".repeat(size);
+    await assert.rejects(save(), /too large/);
+  }
+  state.brief.requirements = Array(201).fill(state.brief.requirements[0]);
+  await assert.rejects(save(), /200 requirements/);
+  assert.equal(requests, 0);
+});
+
+test("same-UID Firebase replacement during rename JSON prevents PUT and clears private fields", async () => {
+  const id = "b".repeat(32);
+  const calls = [];
+  let finish;
+  const runtime = createRuntime({ repository: null, fetchImpl: async (url, options) => {
+    if (url === "/api/auth/me") return response(200, { uid: "user-a", email: "user-a@example.com" });
+    calls.push(options.method);
+    if (url === "/api/projects") return response(200, { projects: calls.length === 1 ? [{ id, project_title: "Private" }] : [] });
+    return { status: 200, json: () => new Promise(resolve => {
+      finish = () => resolve({ id, brief: fullProjectState().brief, questions: [] });
+    }) };
+  }});
+  await runtime.authController.ready;
+  runtime.analysisController.restoreProjectState(fullProjectState());
+  firstAction(runtime, "edit").dispatch("click");
+  runtime.elements.get("#project-dialog-confirm").dispatch("click");
+  await waitFor(() => finish, "rename should fetch full content");
+  runtime.session.switchToDelayed("user-a");
+  finish();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.deepEqual(calls, ["GET", "GET"]);
+  runtime.session.deliverCurrentUser();
+  await waitFor(() => calls.length === 3, "new user should reload projects");
+  assert.equal(runtime.elements.get("#project-dialog-title").value, "");
+  assert.equal(runtime.elements.get("#project-dialog").open, false);
+  assert.equal(runtime.analysisController.getProjectState().brief, null);
   assert.equal(runtime.elements.get("#saved-project-list").children.length, 0);
 });
