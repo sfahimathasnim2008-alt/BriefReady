@@ -11,7 +11,7 @@ from .auth import require_authentication
 from .projects import PROJECT_ID, ProjectStorageUnavailable, project_storage_call
 
 sharing = Blueprint("sharing", __name__)
-_TOKEN = re.compile(r"[A-Za-z0-9_-]{43}", re.ASCII)
+SHARE_TOKEN = re.compile(r"[A-Za-z0-9_-]{43}", re.ASCII)
 _PUBLIC_ERRORS = {
     "invalid": ("This sharing link is invalid.", "SHARE_INVALID", 404),
     "expired": ("This sharing link has expired.", "SHARE_EXPIRED", 410),
@@ -19,7 +19,7 @@ _PUBLIC_ERRORS = {
 }
 
 
-def _digest(token):
+def share_digest(token):
     return sha256(token.encode("ascii")).hexdigest()
 
 
@@ -44,7 +44,7 @@ def manage_share(project_id):
     owner = g.auth_user["uid"]
     if request.method == "POST":
         token = secrets.token_urlsafe(32)
-        result = project_storage_call("generate_share", owner, project_id, _digest(token))
+        result = project_storage_call("generate_share", owner, project_id, share_digest(token))
         if result is not None:
             return jsonify(**result, token=token), 201
     elif request.method == "DELETE":
@@ -66,9 +66,13 @@ def resolve_share():
         data = None
     token = data.get("token") if isinstance(data, dict) and data.keys() == {"token"} else None
     status, content = "invalid", None
-    if isinstance(token, str) and _TOKEN.fullmatch(token):
-        status, content = project_storage_call("resolve_share", _digest(token))
+    if isinstance(token, str) and SHARE_TOKEN.fullmatch(token):
+        status, content = project_storage_call("resolve_share", share_digest(token))
     if status == "active":
         return jsonify(content)
+    return public_share_error(status)
+
+
+def public_share_error(status):
     error, code, http_status = _PUBLIC_ERRORS[status]
     return jsonify(error=error, code=code), http_status

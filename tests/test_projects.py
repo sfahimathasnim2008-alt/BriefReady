@@ -233,7 +233,7 @@ class FirestoreAdapterTests(unittest.TestCase):
         with patch("backend.project_storage.firestore.transactional", side_effect=lambda func: func):
             self.assertIsNone(store.replace("a/b", project_id, b"{}", "Title"))
             self.assertFalse(store.delete("a/b", project_id))
-        transaction.set.assert_not_called()
+        transaction.update.assert_not_called()
         transaction.delete.assert_not_called()
         owners.document.assert_called_with("uid_YS9i")
         owners.document.return_value.collection.assert_called_with("projects")
@@ -276,7 +276,7 @@ class FirestoreAdapterTests(unittest.TestCase):
         self.assertEqual(updated["created_at"], created["created_at"])
         self.assertGreater(updated["updated_at"], created["updated_at"])
         self.assertEqual(updated["questions"], [])
-        self.assertEqual(transaction.set.call_args.args[1]["payload"], replacement)
+        self.assertEqual(transaction.update.call_args.args[1]["payload"], replacement)
         transaction.delete.assert_called_once_with(document)
 
     def test_storage_client_has_explicit_project_and_separate_adc(self):

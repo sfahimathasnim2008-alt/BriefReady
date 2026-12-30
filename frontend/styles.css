@@ -932,3 +932,28 @@ h2 svg, #loading {
   white-space: pre-wrap;
 }
 #client-retry { margin-top: 0.75rem; }
+
+#client-response-form { padding: 0; }
+#client-submit { margin-top: 1rem; }
+#client-response-feedback { margin-top: 0.625rem; }
+#client-response-form label, .response-review-card label { display: block; }
+#client-response-form textarea, .response-review-card textarea {
+  display: block;
+  width: 100%;
+  margin: 0.5rem 0 0;
+}
+.response-review-dialog { width: min(45rem, calc(100vw - 2rem)); }
+.response-review-card {
+  border: 1px solid var(--border);
+  background: var(--surface-soft);
+  border-radius: 0.75rem;
+  padding: 1rem;
+  margin: 0.75rem 0 1rem;
+  overflow-wrap: anywhere;
+}
+.response-review-card h3, .response-review-card h4 { margin: 0.5rem 0; }
+.response-review-card p { white-space: pre-wrap; margin-bottom: 0.5rem; }
+.response-review-list { padding: 0; list-style: none; }
+.response-review-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.75rem; }
+
+.saved-project-actions { flex: 0 1 auto; min-width: 0; }

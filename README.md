@@ -181,3 +181,92 @@ feature. Only the current project version determines the public response.
 4. Switch owner accounts during a pending action and verify the old account's
    sharing dialog and link are cleared. Automated tests cover the seven-day
    expiry boundary without writing live data or changing the clock.
+
+## F8 client responses and owner approval
+
+The existing F7 link opens an editable form. Clients can answer any subset of
+the selected questions without signing in. Blank answers create no review
+items. Separate submissions with identical nonblank answers on the same link
+and form revision return the original receipt. The saved brief stays unchanged
+until its owner accepts an edited proposal.
+
+In **Saved Projects → View Client Responses**, the owner sees the question,
+exact client answer, requirement text as it appeared at submission, and the
+review status. The review counts are per answer. **Accept and Apply** changes
+only the linked requirements whose proposal fields are nonblank. Existing
+requirement categories stay as they are, including `unclear` and `missing`.
+Unlinked manual answers can be acknowledged without editing the brief.
+**Reject** records the decision and leaves the brief unchanged. An outdated
+answer can still be rejected. Ask the client for a fresh response before
+accepting a replacement. The original analysis and reviewed answer history
+remain available.
+
+### F8 API
+
+All bodies use JSON. Public calls send the token in the body. Owner calls
+require the existing F5 bearer token.
+
+| Method and route | Request | Success |
+| --- | --- | --- |
+| `POST /api/shared-projects/response-form` | `{"token":"<F7 token>"}` | `200` with `project_title`, `revision`, and `questions` as an array of `{id,question}` |
+| `POST /api/shared-projects/responses` | `{"token":"<F7 token>","revision":"<form revision>","answers":[{"question_id":"<form question ID>","answer":"Friday, if confirmed."}]}` | `201` with `id`, `created_at`, and `duplicate:false`. An identical retry returns `200` with the same receipt and `duplicate:true`. |
+| `GET /api/projects/{id}/responses` | Optional `?after=<next_cursor>` | `200` with `responses`, `counts`, and `next_cursor` |
+| `PUT /api/projects/{id}/responses/{response_id}/answers/{question_id}` | `{"decision":"accepted","changes":[{"requirement_id":"req-2","requirement":"Confirm the proposed Friday launch."}]}` | `200` with `status`, `counts`, and `project_updated_at` |
+
+Responses list newest submissions first, in pages of up to 20. Pass
+`next_cursor` to load the next page. A null cursor marks the last page.
+Each response has `id`, `created_at`, and `answers`. Each answer has
+`question_id`, `question`, `answer`, `requirements` (items with `id`
+and `requirement`), `status`, `decided_at`, `changes`, and `stale`.
+Statuses and count keys are `pending`, `accepted`, and `rejected`.
+Rejection uses `{"decision":"rejected","changes":[]}`. Accepting an unlinked
+answer uses `{"decision":"accepted","changes":[]}`. IDs and form revisions
+are opaque strings. Timestamps are in UTC.
+
+Submissions allow 1–50 entries, at least one nonblank, and up to 2,000
+characters per answer. Proposed requirement text is also limited to 2,000
+characters per change. The request caps are 1 KiB for form retrieval, 1 MiB
+for submission, and 5 MiB for an owner decision. Response snapshots and review
+history are capped at 800,000 bytes per submission, including reserved space
+for decisions. For unusually long questions or many linked requirements,
+submit a smaller batch. A single question whose snapshot exceeds the limit
+must be shortened by its owner. F6's saved brief size limit remains in force.
+
+Errors include `error` and may include `code`. Invalid input returns `400`.
+Invalid links return `404 SHARE_INVALID`. Expired or revoked links return
+`410 SHARE_EXPIRED` or `410 SHARE_REVOKED`. Owner lookups return `404` for
+missing or other-account projects and response IDs. Stale forms and stale or
+already-reviewed decisions return `409 RESPONSE_STALE`. Oversized payloads
+return `413`, unavailable storage returns `503`, and owner routes preserve
+F5 authentication errors. All F8 responses use `Cache-Control: no-store`.
+
+The F6 project PUT accepts an optional `If-Match` with the quoted saved
+`updated_at`. The browser sends it for saves and renames. A mismatch returns
+`409 PROJECT_STALE`. Older callers can still omit the header. A clean open
+editor refreshes after approval. If it has unsaved edits, those edits remain
+in the editor and the owner is asked to reopen before saving.
+
+### Live browser testing
+
+1. Start Flask from the F8 worktree with the existing virtual environment and
+   Firestore ADC. Set `FIREBASE_PROJECT_ID=briefready-963b9` and run
+   `python -m flask --app backend.app run --host 127.0.0.1 --port 8012`.
+   Verify Firestore Security Rules deny direct browser access to
+   `project_owners/{owner}/projects/{project}/client_responses/{response}`
+   along with the existing private paths.
+2. Save a test project with both selected and unselected questions, including
+   a selected manual question. Open its share link in a private window, submit
+   one answer, and check that blank fields and unselected questions are absent
+   from the owner's response list.
+3. Open **View Client Responses** as the owner. Edit a proposal, accept it,
+   and verify only that linked requirement changed. Reject another answer and
+   verify the brief stayed unchanged. Repeat with a draft open and verify it
+   stays visible when the saved brief changes.
+4. Save a new version of a project with a pending answer and verify stale
+   approval is blocked. Check a second account cannot open the response list.
+   Verify the form and review dialog on mobile and in both themes.
+
+F8 requires no new paid features. Review records remain in a project
+subcollection for history, and the API stops serving them when a project is
+deleted. There is no automatic Firestore cleanup of deleted-project
+subcollections. Keep token and answer bodies out of proxy or analytics logs.

@@ -10,9 +10,9 @@ from werkzeug.exceptions import BadRequest, RequestEntityTooLarge
 
 from .auth import require_authentication
 from .brief import validate_brief
-from .project_storage import get_project_store
+from .project_storage import MAX_PROJECT_BYTES, get_project_store
+from .response_data import ResponseConflict
 
-MAX_PROJECT_BYTES = 1_000_000
 MAX_PROJECT_REQUEST_BYTES = 4 * 1024 * 1024
 PROJECT_ID = re.compile(r"[0-9a-f]{32}")
 _QUESTION_FIELDS = {"id", "requirement_ids", "question", "source", "selected"}
@@ -76,12 +76,12 @@ class ProjectStorageUnavailable(Exception):
     """The authenticated Firestore client could not complete an operation."""
 
 
-def project_storage_call(operation, *args):
+def project_storage_call(operation, *args, **kwargs):
     try:
         store = current_app.config.get("PROJECT_STORE")
         if store is None:
             store = get_project_store()
-        return getattr(store, operation)(*args)
+        return getattr(store, operation)(*args, **kwargs)
     except (GoogleAPIError, GoogleAuthError, RuntimeError, ValueError) as error:
         # Firestore wraps exhausted transaction retries in ValueError.
         if isinstance(error, ValueError) and not isinstance(error.__cause__, Aborted):
@@ -90,8 +90,8 @@ def project_storage_call(operation, *args):
         raise ProjectStorageUnavailable() from error
 
 
-def _storage_call(operation, *args):
-    return project_storage_call(operation, g.auth_user["uid"], *args)
+def _storage_call(operation, *args, **kwargs):
+    return project_storage_call(operation, g.auth_user["uid"], *args, **kwargs)
 
 
 def _not_found():
@@ -141,7 +141,16 @@ def create_projects_blueprint(validate_request_text):
         if project_id is None:
             result = _storage_call("create", payload, title)
         else:
-            result = _storage_call("replace", project_id, payload, title)
+            expected = request.headers.get("If-Match")
+            kwargs = {}
+            if expected is not None:
+                if not re.fullmatch(r'"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z"', expected):
+                    return jsonify(error="If-Match must contain the quoted project updated_at."), 400
+                kwargs["expected_updated_at"] = expected[1:-1]
+            try:
+                result = _storage_call("replace", project_id, payload, title, **kwargs)
+            except ResponseConflict as error:
+                return jsonify(error=str(error), code="PROJECT_STALE"), 409
         if result is None:
             return _not_found()
         return jsonify(result), 201 if project_id is None else 200
