@@ -97,7 +97,7 @@ class FirestoreProjectStore:
                     datetime.now(timezone.utc),
                 ),
             }
-            transaction.set(reference, document)
+            transaction.set(reference, document, merge=True)
             return _full_project(project_id, document)
 
         return replace_existing(self.client.transaction())
@@ -116,3 +116,77 @@ class FirestoreProjectStore:
             return True
 
         return delete_existing(self.client.transaction())
+
+    def share_status(self, uid, project_id):
+        reference = self._projects(uid).document(project_id)
+        snapshot = reference.get(field_paths=("share",), timeout=_TIMEOUT)
+        return _share_status(snapshot.to_dict().get("share")) if snapshot.exists else None
+
+    def generate_share(self, uid, project_id, digest):
+        reference = self._projects(uid).document(project_id)
+        link = self.client.collection("project_share_links").document(digest)
+
+        @firestore.transactional
+        def generate(transaction):
+            snapshot = reference.get(field_paths=("share",), transaction=transaction, timeout=_TIMEOUT)
+            if not snapshot.exists:
+                return None
+            share = {
+                "digest": digest,
+                "expires_at": datetime.now(timezone.utc) + timedelta(days=7),
+                "revoked": False,
+            }
+            transaction.create(link, {"project": reference})
+            transaction.update(reference, {"share": share})
+            return _share_status(share)
+
+        return generate(self.client.transaction())
+
+    def revoke_share(self, uid, project_id):
+        reference = self._projects(uid).document(project_id)
+
+        @firestore.transactional
+        def revoke(transaction):
+            snapshot = reference.get(field_paths=("share",), transaction=transaction, timeout=_TIMEOUT)
+            if not snapshot.exists:
+                return None
+            share = snapshot.to_dict().get("share")
+            if share and not share["revoked"]:
+                share["revoked"] = True
+                transaction.update(reference, {"share.revoked": True})
+            return _share_status(share)
+
+        return revoke(self.client.transaction())
+
+    def resolve_share(self, digest):
+        link = self.client.collection("project_share_links").document(digest).get(timeout=_TIMEOUT)
+        if not link.exists:
+            return "invalid", None
+        # The lookup is immutable. The project read determines both access and
+        # the published content from the same document version.
+        project = link.get("project").get(field_paths=("share", "payload"), timeout=_TIMEOUT)
+        if not project.exists:
+            return "revoked", None
+        document = project.to_dict()
+        share = document.get("share")
+        if not share or share["digest"] != digest or share["revoked"]:
+            return "revoked", None
+        if share["expires_at"] <= datetime.now(timezone.utc):
+            return "expired", None
+        payload = json.loads(document["payload"])
+        return "active", {
+            "project_title": payload["brief"]["project_title"],
+            "questions": [card["question"] for card in payload["questions"] if card["selected"] is True],
+        }
+
+
+def _share_status(share):
+    if share is None:
+        return {"status": "inactive", "expires_at": None}
+    if share["revoked"]:
+        status = "revoked"
+    elif share["expires_at"] <= datetime.now(timezone.utc):
+        status = "expired"
+    else:
+        status = "active"
+    return {"status": status, "expires_at": _timestamp(share["expires_at"])}

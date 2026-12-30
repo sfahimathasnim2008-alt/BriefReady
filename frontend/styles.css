@@ -911,3 +911,24 @@ h2 svg, #loading {
 [data-theme="dark"] .saved-project-card,
 [data-theme="dark"] .project-dialog { background-color: var(--surface); color: var(--ink); border-color: var(--border); }
 [data-theme="dark"] .saved-projects-status[data-state="success"] { color: var(--accent); }
+
+.share-hint { color: var(--muted); font-size: 0.875rem; }
+#share-link { width: 100%; padding: 0.625rem 0.75rem; }
+#share-dialog .project-dialog-actions { flex-wrap: wrap; }
+
+.client-share {
+  margin-top: clamp(1rem, 5vw, 2.5rem);
+  padding: var(--padding);
+  overflow-wrap: anywhere;
+}
+.client-share section { padding: 0; margin-top: 1.5rem; }
+.client-share ol { margin-bottom: 0; padding-inline-start: 1.5rem; }
+.client-share li {
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+  border-radius: 0.625rem;
+  margin-top: 0.75rem;
+  padding: 0.75rem;
+  white-space: pre-wrap;
+}
+#client-retry { margin-top: 0.75rem; }

@@ -14,6 +14,7 @@ from .questions import (
     build_fallback_questions,
     validate_ai_questions,
 )
+from .sharing import sharing
 from .validator import AnalysisValidationError, validate_analysis
 
 FRONTEND_DIR = Path(__file__).resolve().parents[1] / "frontend"
@@ -196,3 +197,17 @@ def validate_questions_endpoint():
 
 
 app.register_blueprint(create_projects_blueprint(validate_request_text))
+
+app.register_blueprint(sharing)
+
+
+@app.get("/share")
+@app.get("/share.html")
+def shared_project_page():
+    response = app.send_static_file("share.html")
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+    )
+    return response

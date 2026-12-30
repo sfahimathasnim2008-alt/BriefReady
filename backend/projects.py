@@ -14,7 +14,7 @@ from .project_storage import get_project_store
 
 MAX_PROJECT_BYTES = 1_000_000
 MAX_PROJECT_REQUEST_BYTES = 4 * 1024 * 1024
-_PROJECT_ID = re.compile(r"[0-9a-f]{32}")
+PROJECT_ID = re.compile(r"[0-9a-f]{32}")
 _QUESTION_FIELDS = {"id", "requirement_ids", "question", "source", "selected"}
 
 
@@ -76,18 +76,22 @@ class ProjectStorageUnavailable(Exception):
     """The authenticated Firestore client could not complete an operation."""
 
 
-def _storage_call(operation, *args):
+def project_storage_call(operation, *args):
     try:
         store = current_app.config.get("PROJECT_STORE")
         if store is None:
             store = get_project_store()
-        return getattr(store, operation)(g.auth_user["uid"], *args)
+        return getattr(store, operation)(*args)
     except (GoogleAPIError, GoogleAuthError, RuntimeError, ValueError) as error:
         # Firestore wraps exhausted transaction retries in ValueError.
         if isinstance(error, ValueError) and not isinstance(error.__cause__, Aborted):
             raise
         current_app.logger.warning("Project storage unavailable (%s)", type(error).__name__)
         raise ProjectStorageUnavailable() from error
+
+
+def _storage_call(operation, *args):
+    return project_storage_call(operation, g.auth_user["uid"], *args)
 
 
 def _not_found():
@@ -116,7 +120,7 @@ def create_projects_blueprint(validate_request_text):
     @routes.route("/<path:project_id>", methods=["GET", "PUT", "DELETE"])
     @require_authentication
     def project(project_id):
-        if not _PROJECT_ID.fullmatch(project_id):
+        if not PROJECT_ID.fullmatch(project_id):
             return _not_found()
         if request.method == "PUT":
             return save_project(project_id)
